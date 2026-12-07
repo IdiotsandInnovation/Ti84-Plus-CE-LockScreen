@@ -1,2 +1,65 @@
 # Ti84-Plus-CE-LockScreen
- 
+
+A color lock screen for the TI-84 Plus CE, written in C with eZ80 assembly helpers
+([CE C toolchain](https://github.com/CE-Programming/toolchain)).
+
+## Features
+
+- Gradient lock screen with a large clock, the date, a battery meter and a padlock icon
+- Passcode of 4–16 digits, which you set yourself and can change later
+- The passcode box shows one dot per digit typed and never shows how long the passcode is
+- `2nd` then `ON` turns the calculator off. Pressing `ON` again wakes it straight into the lock screen.
+- Passcode is stored as a salted hash in an archived appvar (`LockScr`), never as plain text
+- The dots shake on a wrong guess; after 5 wrong guesses input is locked out for 30 s,
+  and each further round of 5 doubles the wait (up to 8 min)
+- After 1 minute with no key pressed the screen dims and the CPU drops from 48 to 6 MHz
+  (any key brightens it again), and
+  after 3 minutes the calculator turns off. `ON` wakes it into the lock screen.
+  This works on the lock screen, the setup screens and the settings menu. Turning off
+  from the settings menu also locks.
+- Settings menu after unlocking: 7 color themes, 12/24-hour clock, change or remove the passcode
+
+## Usage
+
+| Key | Lock screen | Settings |
+| --- | --- | --- |
+| `0`–`9` | type a digit | |
+| `DEL` | erase a digit | |
+| `CLEAR` | clear the entry | exit to the OS |
+| `ENTER` | unlock | select |
+| `2nd`, `ON` | turn off (wakes locked) | turn off (wakes locked) |
+| arrows | | move / change the theme and clock format |
+
+1. Run `prgmLOCK`. On the first run it asks for a new passcode twice.
+2. The settings menu opens. Choose **Lock Now** to lock, or **Exit to OS**.
+3. Run `prgmLOCK` again whenever you want to lock the calculator.
+
+## Building
+
+```sh
+make            # produces bin/LOCK.8xp
+```
+
+Send `bin/LOCK.8xp` to the calculator with TI Connect CE or TiLP. It's built to go straight
+into archive, so it survives a RAM reset (the saved passcode in `LockScr` is archived too).
+The calculator also needs the [CE C libraries](https://github.com/CE-Programming/libraries/releases)
+(`clibs.8xg`). On OS 5.5 and later, assembly programs only run after a jailbreak such as
+[arTIfiCE](https://yvantt.github.io/arTIfiCE/), usually launched from a shell like Cesium.
+
+## Source layout
+
+- `src/main.c`: UI, passcode setup, lock loop and settings (graphx and fileioc)
+- `src/lowlevel.asm`: hand-written eZ80 routines:
+  - `lock_hash`: 24-bit rotate/xor/add hash, run for 200 rounds over the salt and digits
+  - `lock_wipe`: zeroes typed digits in RAM
+  - `lock_power_off`: calls the boot code's `boot_TurnOff` (backlight power cut, LCD panel
+    asleep), masks every interrupt except ON and halts the CPU until ON is pressed, then
+    calls `boot_TurnOn` and restores the program's display settings
+
+## Limitations
+
+This lock keeps casual users out. It doesn't make the calculator secure:
+
+- It only locks while the program is running, so you start it yourself. It doesn't start at power-on.
+- The reset button on the back (or pulling the batteries) ends the program.
+- Anyone with a computer link cable can delete the `LockScr` appvar.
