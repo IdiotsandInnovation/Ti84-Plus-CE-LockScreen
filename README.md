@@ -12,12 +12,19 @@ A color lock screen for the TI-84 Plus CE, written in C with eZ80 assembly helpe
 - Passcode is stored as a salted hash in an archived appvar (`LockScr`), never as plain text
 - The dots shake on a wrong guess; after 5 wrong guesses input is locked out for 30 s,
   and each further round of 5 doubles the wait (up to 8 min)
-- After 1 minute with no key pressed the screen dims and the CPU drops from 48 to 6 MHz
-  (any key brightens it again), and
+- After 1 minute with no key pressed the screen dims (any key brightens it again), and
   after 3 minutes the calculator turns off. `ON` wakes it into the lock screen.
   This works on the lock screen, the setup screens and the settings menu. Turning off
   from the settings menu also locks.
-- Settings menu after unlocking: 7 color themes, 12/24-hour clock, change or remove the passcode
+- **Always-On Display** (in settings): after 1 minute the lock screen dims to a minimal
+  clock face (time and date on black) and stays on. It turns off only with `2nd`, `ON`.
+  The clock face uses the LCD's 1-bit-per-pixel mode, so the CPU can drop from 48 to
+  6 MHz without garbling the picture. Any key brings back the full lock screen.
+  Its look is customizable (settings → Always-On Display → `ENTER`): clock size, background
+  (black by default; the text is always white), position, brightness, which items to show (date, battery, "Locked"), and a preview. An unlocked settings menu left alone for 3 minutes
+  locks itself instead of turning off.
+- Settings menu after unlocking: 7 color themes, 12/24-hour clock, always-on display,
+  change or remove the passcode
 
 ## Usage
 
@@ -52,8 +59,10 @@ The calculator also needs the [CE C libraries](https://github.com/CE-Programming
 - `src/lowlevel.asm`: hand-written eZ80 routines:
   - `lock_hash`: 24-bit rotate/xor/add hash, run for 200 rounds over the salt and digits
   - `lock_wipe`: zeroes typed digits in RAM
+  - `lock_pack_1bpp`: packs an 8 bpp frame into 1 bpp in place for the always-on clock face
   - `lock_power_off`: calls the boot code's `boot_TurnOff` (backlight power cut, LCD panel
-    asleep), masks every interrupt except ON and halts the CPU until ON is pressed, then
+    asleep), drops the CPU to 6 MHz, masks every interrupt except ON and halts it until ON
+    is pressed, then
     calls `boot_TurnOn` and restores the program's display settings
 
 ## Limitations

@@ -100,8 +100,9 @@ _lock_wipe:
 ;      backlight power cut (port 05h bits 4/6), LCD panel put to sleep, LCD
 ;      controller disabled. Port 05h can't be written safely from a program,
 ;      so we let the privileged boot code do it.
-;   2. Every interrupt masked except the ON key, then HALT: the CPU stops
-;      until ON is pressed.
+;   2. CPU slowed to 6 MHz, every interrupt masked except the ON key, then
+;      HALT: the CPU stops until ON is pressed. (6 MHz is only safe with the
+;      LCD off: the LCD controller can't read the frame buffer fast enough.)
 ;   3. boot_TurnOn: panel, LCD controller and backlight power back on (in the
 ;      OS's 16 bpp mode), then the program's LCD settings are put back.
 ;      The caller re-sends the palette.
@@ -121,6 +122,8 @@ BACKLIGHT	:= $F60024
 ON_FLAGS	:= $D00089		; os flags group 9, bit 4 = onInterrupt
 BOOT_TURNON	:= $000384
 BOOT_TURNOFF	:= $000388
+BOOT_6MHZ	:= $00039C		; leave interrupts disabled
+BOOT_48MHZ	:= $0003A0
 
 	public	_lock_power_off
 _lock_power_off:
@@ -138,6 +141,7 @@ _lock_power_off:
 	push	hl
 
 	call	BOOT_TURNOFF		; backlight off, panel asleep, LCD off
+	call	BOOT_6MHZ		; slow the CPU now that the LCD isn't reading RAM
 
 	di
 	ld	hl, (INT_ENABLE)
@@ -150,6 +154,7 @@ _lock_power_off:
 	di
 	pop	hl
 	ld	(INT_ENABLE), hl	; restore the interrupt mask
+	call	BOOT_48MHZ		; full speed before the LCD comes back
 	ei
 
 	call	BOOT_TURNON		; panel, LCD and backlight power back on
@@ -175,4 +180,48 @@ _lock_power_off:
 	ld	a, (ON_STATE)
 	rra
 	jr	c, .wait_on_release
+	ret
+
+; ---------------------------------------------------------------------------
+; void lock_pack_1bpp(uint8_t *buf);
+;
+; Packs a 320x240 8 bpp frame (76,800 bytes) into a 1 bpp frame (9,600
+; bytes) in place, for the low-power always-on clock: any non-zero pixel
+; becomes a 1 bit. Writing never overtakes reading (byte k is written after
+; source bytes 8k..8k+7 are read), so one buffer is enough.
+;
+; Bit order: the first pixel of each group of 8 goes in bit 0, matching the
+; LCD controller's little-endian pixel order (lcd_Control bit 10 = 0, as
+; graphx leaves it). If the clock ever showed up mirrored in 8-pixel strips,
+; changing "rr c" to "rl c" would flip the order.
+; ---------------------------------------------------------------------------
+	public	_lock_pack_1bpp
+_lock_pack_1bpp:
+	pop	de			; return address
+	pop	hl			; buf
+	push	hl
+	push	de
+	push	hl
+	pop	de			; de = destination = start of buf
+	ld	bc, 320 * 240 / 8
+.pack_byte:
+	push	bc
+	ld	bc, $0800		; b = 8 pixels, c = packed byte
+.pack_bit:
+	ld	a, (hl)
+	inc	hl
+	or	a, a			; clears carry; z if the pixel is 0
+	jr	z, .pack_zero
+	scf
+.pack_zero:
+	rr	c			; shift the pixel in from the top
+	djnz	.pack_bit
+	ld	a, c
+	ld	(de), a
+	inc	de
+	pop	bc
+	dec	bc
+	ld	a, b			; bc < 65536, so testing b and c is enough
+	or	a, c
+	jr	nz, .pack_byte
 	ret
