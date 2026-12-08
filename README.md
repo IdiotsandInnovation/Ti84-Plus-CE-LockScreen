@@ -37,6 +37,7 @@ A color lock screen for the TI-84 Plus CE, written in C with eZ80 assembly helpe
 | `CLEAR` | clear the entry | exit to the OS |
 | `ENTER` | unlock | select |
 | `2nd`, `ON` | turn off (wakes locked) | turn off (wakes locked) |
+| `ON` | show the always-on clock face, which stays up (no auto-off) until `ON` or any key | lock and show the clock face |
 | arrows | | move / change the theme and clock format |
 
 1. Run `prgmLOCK`. On the first run it asks for a new passcode twice.

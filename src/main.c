@@ -844,6 +844,7 @@ enum {
     IDLE_NONE,      /* nothing happened: handle the key normally */
     IDLE_WOKE,      /* the key only brightened a dimmed screen: ignore it */
     IDLE_POWERED,   /* the calculator was turned off and has just come back on */
+    IDLE_ON,        /* [ON] pressed by itself: show the always-on clock face */
 };
 
 /*
@@ -851,10 +852,34 @@ enum {
  * [2nd][ON], dims after DIM_SECONDS idle and turns off after OFF_SECONDS
  * (unless the always-on display is enabled: then it stays dimmed).
  */
+/*
+ * Set when [ON] is pressed outside the lock screen: the menu locks, and
+ * lock_screen opens straight on the clock face.
+ */
+static bool aod_requested;
+
+/* The clock face was opened with [ON]: it stays up, no auto-off. */
+static bool aod_manual;
+
+/* True once per press of [ON] (edge, not level). */
+static bool on_pressed(void)
+{
+    static bool was_down;
+    bool down = kb_On;
+    bool edge = down && !was_down;
+    was_down = down;
+    return edge;
+}
+
 static uint8_t idle_update(uint8_t key)
 {
     tick();
-    if (handle_power(key)) return IDLE_POWERED;
+    if (handle_power(key)) return IDLE_POWERED;     /* [2nd][ON] */
+    if (on_pressed()) {
+        /* [ON] by itself (with [2nd] it was handled just above) */
+        last_input = uptime;
+        return IDLE_ON;
+    }
     if (key) {
         last_input = uptime;
         if (dimmed) {
@@ -866,7 +891,8 @@ static uint8_t idle_update(uint8_t key)
     }
 
     unsigned int idle = uptime - last_input;
-    if (idle >= OFF_SECONDS && !cfg.always_on) {
+    /* no auto-off with always-on, or while a clock face opened by [ON] shows */
+    if (idle >= OFF_SECONDS && !cfg.always_on && !(aod_active && aod_manual)) {
         power_off();
         return IDLE_POWERED;
     }
@@ -1143,6 +1169,15 @@ static void lock_screen(void)
             continue;
         }
         if (ev == IDLE_WOKE) continue;
+        if (ev == IDLE_ON) {
+            if (aod_active) {
+                undim();                    /* [ON] again: back to the lock screen */
+                redraw = R_ALL;
+            } else {
+                aod_requested = true;       /* show the clock face (below) */
+            }
+            continue;
+        }
 
         if (key) {
             uint8_t d = key_to_digit(key);
@@ -1220,10 +1255,17 @@ static void lock_screen(void)
             redraw |= R_CLOCK | R_STATUS;       /* time, date, battery */
         }
 
-        /* always-on display: once dimmed, switch to the low-power clock face */
-        if (dimmed && cfg.always_on && !aod_active) {
+        /*
+         * Switch to the low-power clock face: when dimmed with always-on
+         * enabled, or on request ([ON]) whatever the setting. One opened
+         * with [ON] stays up until a key is pressed (no auto-off).
+         */
+        if (!aod_active && (aod_requested || (dimmed && cfg.always_on))) {
+            aod_manual = aod_requested;
+            aod_requested = false;
             n = 0;
             lock_wipe(entry, sizeof entry);
+            if (!dimmed) dim();
             aod_enter();
         }
         if (aod_active) {
@@ -1354,7 +1396,8 @@ static bool aod_settings_menu(bool *changed)
         uint8_t ev = idle_update(key);
         if (second_armed != prev_armed) redraw |= R_STATUS;
         if (power_changed()) redraw |= R_STATUS;
-        if (ev == IDLE_POWERED) return true;
+        if (ev == IDLE_ON) aod_requested = true;
+        if (ev == IDLE_POWERED || ev == IDLE_ON) return true;
         if (ev == IDLE_WOKE) continue;
         if (cfg.always_on && uptime - last_input >= OFF_SECONDS) return true;
 
@@ -1484,7 +1527,8 @@ static bool name_editor(bool *changed)
         uint8_t ev = idle_update(key);
         if (second_armed != prev_armed) redraw |= R_STATUS;
         if (power_changed()) redraw |= R_STATUS;
-        if (ev == IDLE_POWERED) return true;
+        if (ev == IDLE_ON) aod_requested = true;
+        if (ev == IDLE_POWERED || ev == IDLE_ON) return true;
         if (ev == IDLE_WOKE) continue;
         if (cfg.always_on && uptime - last_input >= OFF_SECONDS) return true;
 
@@ -1555,9 +1599,10 @@ static bool settings_menu(void)
         /* [2nd] toggles 2nd and any other key clears it: redraw the tag */
         if (second_armed != prev_armed) redraw |= R_STATUS;
         if (power_changed()) redraw |= R_STATUS;   /* charger plugged/unplugged */
-        if (ev == IDLE_POWERED) {
+        if (ev == IDLE_POWERED || ev == IDLE_ON) {
             if (changed) save_settings();
-            return true;            /* wake up locked */
+            if (ev == IDLE_ON) aod_requested = true;
+            return true;            /* lock (on the clock face for [ON]) */
         }
         if (ev == IDLE_WOKE) continue;
         if (cfg.always_on && uptime - last_input >= OFF_SECONDS) {
