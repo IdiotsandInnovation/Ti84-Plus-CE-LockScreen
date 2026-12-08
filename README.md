@@ -70,8 +70,8 @@ The calculator also needs the [CE C libraries](https://github.com/CE-Programming
 This lock keeps casual users out. It doesn't make the calculator secure:
 
 - It only locks while the program is running, so you start it yourself. It doesn't start at power-on.
-- The reset button on the back (or pulling the batteries) ends the program.
-- Anyone with a computer link cable can delete the `LockScr` appvar.
+- The reset button on the back (or pulling the batteries) ends the program. (I mean, you could physically disable the reset button)
+- Anyone with a computer link cable can delete the `LockScr` appvar, but them reading the var won't expose your passcode, as it is encrypted. Additionally file transfer will not work while the program is running.
 
 ## Licensing and Credits:
 You are free to redistribute, modify, adapt, or use this program as long as you follow the guidelines of the CC-BY-SA 4.0 license:
