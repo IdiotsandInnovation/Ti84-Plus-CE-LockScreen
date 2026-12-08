@@ -36,6 +36,7 @@ void lock_pack_1bpp(uint8_t *buf);
 #define PIN_MAX         16
 #define HASH_ROUNDS     200
 #define FAILS_PER_LOCK  5
+#define NAME_MAX        20      /* characters in the lock screen name */
 #define DIM_SECONDS     60      /* idle time before the screen dims */
 #define OFF_SECONDS     180     /* idle time before it turns off */
 
@@ -86,13 +87,19 @@ typedef struct {
     uint8_t aod_pos;        /* 0 top, 1 middle, 2 bottom */
     uint8_t aod_bright;     /* index into aod_bright_names */
     uint8_t aod_bg;         /* index into aod_bgs (0 = black) */
+    char name[NAME_MAX + 1];    /* shown under the clock; "" = none */
 } settings_t;
 
 #define AOD_SHOW_DATE     (1 << 0)
 #define AOD_SHOW_BATTERY  (1 << 1)
 #define AOD_SHOW_LOCKED   (1 << 2)
+#define AOD_HIDE_NAME     (1 << 3)  /* inverted so earlier saves show the name */
 
-static const uint8_t aod_sizes[] = { 3, 4, 5, 6 };          /* clock text scale */
+/*
+ * Clock text scale in halves: 4.5x, 5.5x, 6x, 6.5x. The same in 12- and
+ * 24-hour mode; 6.5x is the largest where "12:00 PM" still fits the width.
+ */
+static const uint8_t aod_sizes[] = { 9, 11, 12, 13 };
 static const char *const aod_size_names[] = { "Small", "Medium", "Large", "Huge" };
 #define NUM_AOD_SIZES 4
 
@@ -211,6 +218,7 @@ static bool load_settings(void)
     if (cfg.aod_pos > 2) cfg.aod_pos = 1;
     if (cfg.aod_bright > 2) cfg.aod_bright = 1;
     if (cfg.aod_bg >= NUM_AOD_BGS) cfg.aod_bg = 0;
+    cfg.name[NAME_MAX] = '\0';     /* older saves read as "" (memset) */
     return ok;
 }
 
@@ -438,35 +446,129 @@ static void format_time(char *buf, const char **suffix)
     }
 }
 
+#define LOCK_CLOCK_SCALE  6     /* lock screen clock: rows 30-77 */
+#define LOCK_SUFFIX_H     18    /* AM/PM letter height in pixels */
+
+/*
+ * AM/PM as line drawings with an even stroke (thickness scales with size). graphx's 8x8 font
+ * looks lumpy and bold once scaled up, so these three letters are drawn as
+ * lines on a 4x6 grid instead. Each glyph is a polyline; 0xFF starts a new stroke.
+ */
+#define PEN_UP 0xFF
+static const uint8_t glyph_A[] = { 0,6, 2,0, 4,6, PEN_UP, 1,4, 3,4 };
+static const uint8_t glyph_M[] = { 0,6, 0,0, 2,3, 4,0, 4,6 };
+static const uint8_t glyph_P[] = { 0,6, 0,0, 3,0, 4,1, 4,2, 3,3, 0,3 };
+
+/* Stroke thickness grows with the letter height: 13 px -> 2, 16-18 -> 3,
+   19 (Huge) -> 4. */
+static int ampm_stroke(int h)
+{
+    int t = h * 4 / 19;
+    return t < 1 ? 1 : t;
+}
+
+/* Distance from one letter's left edge to the next: 4 grid units + a gap
+   of 1.5 units, but never less than the stroke plus 2 px of clear space. */
+static int ampm_advance(int h)
+{
+    int gap = h * 3 / 12;
+    if (gap < ampm_stroke(h) + 2) gap = ampm_stroke(h) + 2;
+    return h * 8 / 12 + gap;
+}
+
+static int ampm_width(int h)
+{
+    /* two letters, plus the pen's overhang on each side */
+    return ampm_advance(h) + h * 8 / 12 + ampm_stroke(h) - 1;
+}
+
+/* A line drawn with a square pen t pixels wide (the pen starts at the point). */
+static void thick_line(int x0, int y0, int x1, int y1, int t)
+{
+    for (int oy = 0; oy < t; oy++) {
+        for (int ox = 0; ox < t; ox++) {
+            gfx_Line(x0 + ox, y0 + oy, x1 + ox, y1 + oy);
+        }
+    }
+}
+
+/*
+ * Draw "AM"/"PM" with its top-left at (x, y), h pixels tall (the pen's
+ * overhang included).
+ */
+static void draw_ampm(const char *suffix, int x, int y, int h, uint8_t color)
+{
+    const int t = ampm_stroke(h);
+    h -= t - 1;                             /* the pen's overhang stays inside the box */
+    gfx_SetColor(color);
+    for (uint8_t i = 0; i < 2; i++) {
+        const uint8_t *g;
+        uint8_t len;
+        if (suffix[i] == 'A')      { g = glyph_A; len = sizeof glyph_A; }
+        else if (suffix[i] == 'P') { g = glyph_P; len = sizeof glyph_P; }
+        else                       { g = glyph_M; len = sizeof glyph_M; }
+
+        int gx = x + i * ampm_advance(h);
+        bool pen = false;
+        int px = 0, py = 0;
+        for (uint8_t k = 0; k < len; ) {
+            if (g[k] == PEN_UP) {
+                pen = false;
+                k++;
+                continue;
+            }
+            int nx = gx + g[k] * h / 6, ny = y + g[k + 1] * h / 6;
+            if (pen) thick_line(px, py, nx, ny, t);
+            pen = true;
+            px = nx;
+            py = ny;
+            k += 2;
+        }
+    }
+}
+
 static void draw_clock(int y)
 {
     char buf[8];
     const char *suffix;
 
     format_time(buf, &suffix);
-    gfx_SetTextScale(4, 4);
-    text_color(C_WHITE);
+
+    /* clock centred on the screen; AM/PM to its right, bottom-aligned */
+    gfx_SetTextScale(LOCK_CLOCK_SCALE, LOCK_CLOCK_SCALE);
     int w = (int)gfx_GetStringWidth(buf);
     int x = (GFX_LCD_WIDTH - w) / 2;
+    text_color(C_WHITE);
     gfx_PrintStringXY(buf, x, y);
     gfx_SetTextScale(1, 1);
     if (suffix) {
-        text_color(C_SOFT);
-        gfx_PrintStringXY(suffix, x + w + 4, y + 24);
+        /* the font's glyphs end 1-2 px above the cell bottom: match that */
+        draw_ampm(suffix, x + w + 2, y + 8 * LOCK_CLOCK_SCALE - LOCK_SUFFIX_H - 2 * LOCK_CLOCK_SCALE / 2,
+                  LOCK_SUFFIX_H, C_SOFT);
     }
 }
 
-/* Padlock icon. lift > 0 raises the shackle (unlock animation). */
+/*
+ * Padlock icon. The shackle is the top half of a ring (radius 9-12) plus two
+ * legs down into the body. lift > 0 raises it (unlock animation): the right
+ * leg stays in the body and the left one comes out, leaving a gap, like an
+ * open padlock. (Drawing whole circles showed a closed loop when raised.)
+ */
 static void draw_padlock(int cx, int cy, uint8_t color, uint8_t lift)
 {
+    int acy = cy - lift;                    /* centre of the arc */
+
     gfx_SetColor(color);
-    for (uint8_t r = 9; r <= 12; r++) {
-        gfx_Circle(cx, cy - lift, r);
+    for (int dy = -12; dy <= 0; dy++) {
+        for (int dx = -12; dx <= 12; dx++) {
+            int d2 = dx * dx + dy * dy;
+            if (d2 >= 72 && d2 <= 156) gfx_SetPixel(cx + dx, acy + dy);
+        }
     }
     if (lift) {
-        /* draw the shackle legs so it looks pulled out */
-        gfx_FillRectangle(cx - 12, cy - lift, 4, lift);
-        gfx_FillRectangle(cx + 9, cy - lift, 4, lift / 2);
+        int gap = lift < 5 ? lift : 5;      /* how far the left leg is out */
+        gfx_FillRectangle(cx + 9, acy, 4, lift);            /* right: into the body */
+        if (lift > gap) gfx_FillRectangle(cx - 12, acy, 4, lift - gap);
     }
     gfx_FillRectangle(cx - 16, cy, 33, 24);
     gfx_SetColor(C_DARK);
@@ -530,6 +632,64 @@ static void dim(void)
 }
 
 /*
+ * Text at a fractional scale (num/den), drawn in one colour.
+ * graphx only scales text by whole numbers, so the string is drawn once at
+ * 1x into a scratch strip, then stretched (nearest neighbour) into the
+ * current draw buffer. graphx draws wherever lcd_LpBase points, so pointing
+ * it at the scratch strip for a moment is enough.
+ */
+/*
+ * The LCD base registers ignore the low 3 address bits, so the strip must
+ * start on an 8-byte boundary; otherwise graphx draws up to 7 bytes before
+ * it and corrupts neighbouring variables. Over-allocate and align by hand.
+ */
+static uint8_t text_scratch_raw[8 * GFX_LCD_WIDTH + 7];
+
+static uint8_t (*scratch_strip(void))[GFX_LCD_WIDTH]
+{
+    return (uint8_t (*)[GFX_LCD_WIDTH])(((uint24_t)text_scratch_raw + 7) & ~(uint24_t)7);
+}
+
+static void print_scaled(const char *str, int x, int y, uint8_t num, uint8_t den,
+                         uint8_t color)
+{
+    uint24_t draw_target = lcd_LpBase;
+    uint8_t (*dest)[GFX_LCD_WIDTH] = gfx_vbuffer;
+    uint8_t (*text_scratch)[GFX_LCD_WIDTH] = scratch_strip();
+
+    memset(text_scratch, 0, 8 * GFX_LCD_WIDTH);
+    lcd_LpBase = (uint24_t)text_scratch;
+    gfx_SetTextScale(1, 1);
+    gfx_SetTextFGColor(1);
+    gfx_PrintStringXY(str, 0, 0);           /* <= 20 chars: fits in 160 px */
+    lcd_LpBase = draw_target;
+
+    unsigned int w = gfx_GetStringWidth(str) * num / den;
+    unsigned int h = 8u * num / den;
+    for (unsigned int r = 0; r < h; r++) {
+        const uint8_t *src = text_scratch[r * den / num];
+        uint8_t *row = &dest[y + r][x];
+        for (unsigned int c = 0; c < w; c++) {
+            if (src[c * den / num]) row[c] = color;
+        }
+    }
+}
+
+/* Width of str at scale num/den. */
+static unsigned int scaled_width(const char *str, uint8_t num, uint8_t den)
+{
+    gfx_SetTextScale(1, 1);
+    return gfx_GetStringWidth(str) * num / den;
+}
+
+static void print_scaled_centered(const char *str, int y, uint8_t num, uint8_t den,
+                                  uint8_t color)
+{
+    int w = (int)scaled_width(str, num, den);
+    print_scaled(str, ((int)GFX_LCD_WIDTH - w) / 2, y, num, den, color);
+}
+
+/*
  * Low-power always-on view. With Always-On Display, a dimmed lock screen
  * becomes a plain clock face shown in the LCD's 1 bpp mode. The LCD then
  * reads 9.6 KB per frame instead of 76.8 KB, which leaves enough bus time to
@@ -545,10 +705,11 @@ static void aod_show(void)
 {
     char buf[32];
     const char *suffix;
-    uint8_t scale = aod_sizes[cfg.aod_size];
+    uint8_t half = aod_sizes[cfg.aod_size];     /* clock scale x2 */
     bool show_date = cfg.aod_show & AOD_SHOW_DATE;
     bool show_batt = cfg.aod_show & AOD_SHOW_BATTERY;
     bool show_lock = cfg.aod_show & AOD_SHOW_LOCKED;
+    bool show_name = cfg.name[0] && !(cfg.aod_show & AOD_HIDE_NAME);
 
     gfx_SetDrawBuffer();            /* whichever buffer isn't on screen */
     uint8_t *frame = (uint8_t *)gfx_vbuffer;
@@ -567,24 +728,57 @@ static void aod_show(void)
         print_centered("Locked", GFX_LCD_HEIGHT - 18);
     }
 
-    int h = 8 * scale;
-    if (show_date) h += 12 + 8;
+    /* name at 3x, stepping down for long names so it fits the width */
+    uint8_t name_scale = 3;
+    if (show_name) {
+        while (name_scale > 1 &&
+               strlen(cfg.name) * 8 * name_scale > GFX_LCD_WIDTH - 8) {
+            name_scale--;
+        }
+    }
+
+    /* largest clock size up to the setting that fits the screen width */
+    /*
+     * AM/PM scales with the clock: 3/8 of its height, drawn thin. The size
+     * doesn't depend on the clock mode: it's checked against the widest case,
+     * a 5-character time plus AM/PM (the table already fits; this is a guard).
+     */
+    format_time(buf, &suffix);
+    int suffix_h = 3 * half / 2;            /* clock height is 4 * half */
+    while (half > 2 && 40 * half / 2 + 4 + ampm_width(3 * half / 2) > GFX_LCD_WIDTH - 8) {
+        half--;
+        suffix_h = 3 * half / 2;
+    }
+    int suffix_w = suffix ? 4 + ampm_width(suffix_h) : 0;
+    int clock_h = 8 * half / 2;
+
+    int h = clock_h;
+    if (show_date) h += 12 + 12;            /* date at 1.5x: 12 px tall */
+    if (show_name) h += 12 + 8 * name_scale;
     int y = cfg.aod_pos == 0 ? 28 :
             cfg.aod_pos == 2 ? GFX_LCD_HEIGHT - 30 - h :
             (GFX_LCD_HEIGHT - h) / 2;
 
-    format_time(buf, &suffix);
-    gfx_SetTextScale(scale, scale);
-    int w = (int)gfx_GetStringWidth(buf);
-    int x = (GFX_LCD_WIDTH - w) / 2;
-    gfx_PrintStringXY(buf, x, y);
+    int w = (int)scaled_width(buf, half, 2);
+    int x = (GFX_LCD_WIDTH - w - suffix_w) / 2;
+    print_scaled(buf, x, y, half, 2, 1);
+    if (suffix) {
+        draw_ampm(suffix, x + w + 4, y + clock_h - suffix_h - half / 2, suffix_h, 1);
+    }
     gfx_SetTextScale(1, 1);
-    if (suffix) gfx_PrintStringXY(suffix, x + w + 4, y + 8 * scale - 8);
-    y += 8 * scale;
+    gfx_SetTextFGColor(1);
+    y += clock_h;
 
     if (show_date) {
         format_date(buf);
-        print_centered(buf, y + 12);
+        print_scaled_centered(buf, y + 12, 3, 2, 1);     /* 1.5x */
+        y += 12 + 12;
+    }
+    gfx_SetTextFGColor(1);
+    if (show_name) {
+        gfx_SetTextScale(name_scale, name_scale);
+        print_centered(cfg.name, y + 12);
+        gfx_SetTextScale(1, 1);
     }
 
     lock_pack_1bpp(frame);
@@ -806,18 +1000,46 @@ static bool setup_pin(void)
 /* ---- lock screen ------------------------------------------------------- */
 
 /* Lock screen layout: each piece repaints its own strip of background. */
-#define LOCK_FIELD_Y 152
+/*
+ * Clock rows 30-77. Bottom-anchored stack, ending a few pixels above the key
+ * hints (row 211): padlock 120-155 (raised shackle from 111), prompt line
+ * 165-172 (shows "Enter Passcode", or the wrong-passcode / lockout message in
+ * its place), box 179-206. The name fills the gap between clock and padlock.
+ */
+#define LOCK_PAD_Y    132     /* padlock body top (shackle centre) */
+#define LOCK_PROMPT_Y 165
+#define LOCK_FIELD_Y  179
+#define NAME_TOP      80      /* first row below the clock */
+#define NAME_BOTTOM   110     /* last row above the raised shackle */
+
+/*
+ * Name, centred in the gap between the clock and the padlock: the largest
+ * whole scale that fits the width (up to 4x), then 25% smaller (x 3/4),
+ * except at 1x.
+ */
+static void draw_name(void)
+{
+    if (!cfg.name[0]) return;
+    uint8_t scale = 4;
+    while (scale > 1 && strlen(cfg.name) * 8 * scale > GFX_LCD_WIDTH - 8) scale--;
+    /* at 1x the 8 px font can't lose rows and stay readable: keep it as is */
+    uint8_t num = scale > 1 ? 3 * scale : 1, den = scale > 1 ? 4 : 1;
+    int h = 8 * num / den;
+    print_scaled_centered(cfg.name, NAME_TOP + (NAME_BOTTOM - NAME_TOP + 1 - h) / 2,
+                          num, den, C_WHITE);
+}
 
 static void lock_clock(void)
 {
-    draw_bg_band(26, 40);
+    draw_bg_band(26, 54);           /* rows 26-79: stops above the name */
     draw_clock(30);
 }
 
 static void lock_padlock(uint8_t color, uint8_t lift)
 {
-    draw_bg_band(78, 50);
-    draw_padlock(GFX_LCD_WIDTH / 2, 102, color, lift);
+    /* from the fully raised shackle's top to the bottom of the body */
+    draw_bg_band(LOCK_PAD_Y - 21, 46);
+    draw_padlock(GFX_LCD_WIDTH / 2, LOCK_PAD_Y, color, lift);
 }
 
 /* The box is opaque, so it only needs the background behind it when it moves. */
@@ -827,13 +1049,17 @@ static void lock_field(uint8_t typed, int shake, uint8_t color, bool moved)
     draw_field(typed, LOCK_FIELD_Y, shake, color);
 }
 
+/* Prompt line: "Enter Passcode", or a message (wrong passcode etc.) instead. */
+static void draw_prompt(const char *msg, uint8_t color)
+{
+    text_color(msg ? color : C_WHITE);
+    print_centered(msg ? msg : "Enter Passcode", LOCK_PROMPT_Y);
+}
+
 static void lock_msg(const char *msg, uint8_t color)
 {
-    draw_bg_band(188, 14);
-    if (msg) {
-        text_color(color);
-        print_centered(msg, 192);
-    }
+    draw_bg_band(LOCK_PROMPT_Y - 3, 14);
+    draw_prompt(msg, color);
 }
 
 static void render_lock_full(uint8_t typed, const char *msg)
@@ -841,14 +1067,10 @@ static void render_lock_full(uint8_t typed, const char *msg)
     begin_frame();
     draw_status_bar();
     draw_clock(30);
-    draw_padlock(GFX_LCD_WIDTH / 2, 102, C_ACCENT, 0);
-    text_color(C_WHITE);
-    print_centered("Enter Passcode", 138);
+    draw_name();
+    draw_padlock(GFX_LCD_WIDTH / 2, LOCK_PAD_Y, C_ACCENT, 0);
+    draw_prompt(msg, C_ERROR);
     draw_field(typed, LOCK_FIELD_Y, 0, C_WHITE);
-    if (msg) {
-        text_color(C_ERROR);
-        print_centered(msg, 192);
-    }
     text_color(C_SOFT);
     print_centered("[ENTER] unlock   [DEL] erase", 211);
     print_centered("[2nd][ON] turn off", 225);
@@ -1025,7 +1247,7 @@ static void lock_screen(void)
 
 /* ---- settings menu (shown after unlocking) ----------------------------- */
 
-enum { M_EXIT, M_LOCK, M_PIN, M_THEME, M_CLOCK, M_AOD, M_REMOVE, M_COUNT };
+enum { M_EXIT, M_LOCK, M_PIN, M_NAME, M_THEME, M_CLOCK, M_AOD, M_REMOVE, M_COUNT };
 
 /* "< value >" for a row that can be changed with the arrow keys */
 static const char *arrows(char *buf, const char *value)
@@ -1072,19 +1294,20 @@ static void draw_menu(const char *const labels[M_COUNT], uint8_t sel)
     values[M_THEME] = arrows(theme, themes[cfg.theme].name);
     values[M_CLOCK] = cfg.clock24 ? "< 24-hour >" : "< 12-hour >";
     values[M_AOD]   = cfg.always_on ? "On >" : "Off >";   /* [ENTER] opens its settings */
-    draw_list(labels, values, M_COUNT, sel, 54, 21, M_REMOVE);
+    values[M_NAME]  = cfg.name[0] ? cfg.name : "(none) >";
+    draw_list(labels, values, M_COUNT, sel, 54, 19, M_REMOVE);
 }
 
 /* ---- always-on display settings ---------------------------------------- */
 
-enum { A_ENABLED, A_SIZE, A_BG, A_POS, A_BRIGHT, A_DATE, A_BATT, A_LOCKED,
-       A_PREVIEW, A_BACK, A_COUNT };
+enum { A_ENABLED, A_SIZE, A_BG, A_POS, A_BRIGHT, A_NAME, A_DATE, A_BATT,
+       A_LOCKED, A_PREVIEW, A_BACK, A_COUNT };
 
 static void draw_aod_menu(uint8_t sel)
 {
     static const char *const labels[A_COUNT] = {
         "Enabled", "Clock Size", "Background", "Position", "Brightness",
-        "Show Date", "Show Battery", "Show \"Locked\"", "Preview", "Back"
+        "Show Name", "Show Date", "Show Battery", "Show \"Locked\"", "Preview", "Back"
     };
     char b1[16], b3[16], b4[16], b5[16];
     const char *values[A_COUNT] = { 0 };
@@ -1093,11 +1316,13 @@ static void draw_aod_menu(uint8_t sel)
     values[A_BG]      = arrows(b5, aod_bgs[cfg.aod_bg].name);
     values[A_POS]     = arrows(b3, aod_pos_names[cfg.aod_pos]);
     values[A_BRIGHT]  = arrows(b4, aod_bright_names[cfg.aod_bright]);
+    values[A_NAME]    = !cfg.name[0] ? "(no name)" :
+                        cfg.aod_show & AOD_HIDE_NAME ? "< Off >" : "< On >";
     values[A_DATE]    = cfg.aod_show & AOD_SHOW_DATE ? "< On >" : "< Off >";
     values[A_BATT]    = cfg.aod_show & AOD_SHOW_BATTERY ? "< On >" : "< Off >";
     values[A_LOCKED]  = cfg.aod_show & AOD_SHOW_LOCKED ? "< On >" : "< Off >";
     values[A_PREVIEW] = "[ENTER]";
-    draw_list(labels, values, A_COUNT, sel, 46, 17, -1);
+    draw_list(labels, values, A_COUNT, sel, 42, 16, -1);
 }
 
 static uint8_t cycle(uint8_t v, uint8_t count, bool back)
@@ -1152,6 +1377,7 @@ static bool aod_settings_menu(bool *changed)
                 case A_BG:      cfg.aod_bg = cycle(cfg.aod_bg, NUM_AOD_BGS, left); break;
                 case A_POS:     cfg.aod_pos = cycle(cfg.aod_pos, 3, left); break;
                 case A_BRIGHT:  cfg.aod_bright = cycle(cfg.aod_bright, 3, left); break;
+                case A_NAME:    cfg.aod_show ^= AOD_HIDE_NAME; break;
                 case A_DATE:    cfg.aod_show ^= AOD_SHOW_DATE; break;
                 case A_BATT:    cfg.aod_show ^= AOD_SHOW_BATTERY; break;
                 case A_LOCKED:  cfg.aod_show ^= AOD_SHOW_LOCKED; break;
@@ -1180,11 +1406,141 @@ static bool aod_settings_menu(bool *changed)
     }
 }
 
+/* ---- name editor -------------------------------------------------------- */
+
+enum { MODE_UPPER, MODE_LOWER, MODE_DIGITS, MODE_COUNT };
+
+/* The calculator's ALPHA letters, plus a few punctuation keys. */
+static const struct { uint8_t key; char c; } alpha_keys[] = {
+    { sk_Math, 'A' }, { sk_Apps, 'B' }, { sk_Prgm, 'C' }, { sk_Recip, 'D' },
+    { sk_Sin, 'E' }, { sk_Cos, 'F' }, { sk_Tan, 'G' }, { sk_Power, 'H' },
+    { sk_Square, 'I' }, { sk_Comma, 'J' }, { sk_LParen, 'K' }, { sk_RParen, 'L' },
+    { sk_Div, 'M' }, { sk_Log, 'N' }, { sk_7, 'O' }, { sk_8, 'P' },
+    { sk_9, 'Q' }, { sk_Mul, 'R' }, { sk_Ln, 'S' }, { sk_4, 'T' },
+    { sk_5, 'U' }, { sk_6, 'V' }, { sk_Sub, 'W' }, { sk_Store, 'X' },
+    { sk_1, 'Y' }, { sk_2, 'Z' }, { sk_0, ' ' }, { sk_DecPnt, '.' },
+    { sk_Chs, '?' }, { sk_Add, '\'' }, { sk_3, '!' },
+};
+
+static char key_char(uint8_t key, uint8_t mode)
+{
+    if (mode == MODE_DIGITS) {
+        uint8_t d = key_to_digit(key);
+        if (d != 0xFF) return (char)('0' + d);
+        if (key == sk_DecPnt) return '.';
+        if (key == sk_Sub || key == sk_Chs) return '-';
+        if (key == sk_Add) return '+';
+        return 0;
+    }
+    for (uint8_t i = 0; i < sizeof alpha_keys / sizeof alpha_keys[0]; i++) {
+        if (alpha_keys[i].key == key) {
+            char c = alpha_keys[i].c;
+            if (mode == MODE_LOWER && c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            return c;
+        }
+    }
+    return 0;
+}
+
+static void draw_name_box(const char *text, uint8_t mode)
+{
+    static const char *const mode_names[MODE_COUNT] = { "ABC", "abc", "123" };
+    const int x = 32, y = 90, w = 256, h = 28;
+
+    gfx_SetColor(C_PANEL);
+    gfx_FillRectangle_NoClip(x, y, w, h);
+    gfx_SetColor(C_ACCENT);
+    gfx_Rectangle_NoClip(x, y, w, h);
+    gfx_Rectangle_NoClip(x + 1, y + 1, w - 2, h - 2);
+    text_color(C_WHITE);
+    gfx_PrintStringXY(text, x + 10, y + 10);
+    if (strlen(text) < NAME_MAX) {
+        text_color(C_ACCENT);
+        gfx_PrintString("_");               /* cursor */
+    }
+    /* typing mode tag at the right end of the box */
+    gfx_SetColor(C_ACCENT);
+    gfx_FillRectangle_NoClip(x + w - 36, y + 7, 30, 14);
+    text_color(C_DARK);
+    gfx_PrintStringXY(mode_names[mode], x + w - 33, y + 10);
+}
+
+/*
+ * Edit the lock screen name. [ENTER] saves, [CLEAR] cancels (or clears the
+ * text first if there is any). Returns true if the menu should lock.
+ */
+static bool name_editor(bool *changed)
+{
+    char text[NAME_MAX + 1];
+    uint8_t len = (uint8_t)strlen(cfg.name);
+    uint8_t mode = MODE_UPPER;
+    uint8_t redraw = R_ALL;
+
+    strcpy(text, cfg.name);
+    for (;;) {
+        uint8_t key = os_GetCSC();
+
+        bool prev_armed = second_armed;
+        uint8_t ev = idle_update(key);
+        if (second_armed != prev_armed) redraw |= R_STATUS;
+        if (power_changed()) redraw |= R_STATUS;
+        if (ev == IDLE_POWERED) return true;
+        if (ev == IDLE_WOKE) continue;
+        if (cfg.always_on && uptime - last_input >= OFF_SECONDS) return true;
+
+        char c = key_char(key, mode);
+        if (c && len < NAME_MAX) {
+            text[len++] = c;
+            text[len] = '\0';
+            redraw |= R_FIELD;
+        } else if (key == sk_Alpha) {
+            mode = (uint8_t)((mode + 1) % MODE_COUNT);
+            redraw |= R_FIELD;
+        } else if (key == sk_Del && len) {
+            text[--len] = '\0';
+            redraw |= R_FIELD;
+        } else if (key == sk_Clear) {
+            if (!len) return false;         /* cancel */
+            len = 0;
+            text[0] = '\0';
+            redraw |= R_FIELD;
+        } else if (key == sk_Enter) {
+            /* trim trailing spaces */
+            while (len && text[len - 1] == ' ') text[--len] = '\0';
+            if (strcmp(text, cfg.name)) {
+                strcpy(cfg.name, text);
+                *changed = true;
+            }
+            return false;
+        }
+
+        if (redraw & R_ALL) {
+            begin_frame();
+            draw_status_bar();
+            gfx_SetTextScale(2, 2);
+            text_color(C_WHITE);
+            print_centered("Lock Screen Name", 44);
+            gfx_SetTextScale(1, 1);
+            text_color(C_SOFT);
+            print_centered("Shown under the clock (empty = none)", 130);
+            print_centered("[ALPHA] ABC/abc/123   [0] space", 178);
+            print_centered("[DEL] erase   [CLEAR] clear/cancel", 194);
+            print_centered("[ENTER] save", 210);
+            draw_name_box(text, mode);
+            end_frame();
+        } else {
+            if (redraw & R_STATUS) draw_status_bar();
+            if (redraw & R_FIELD) draw_name_box(text, mode);   /* opaque box */
+        }
+        redraw = 0;
+    }
+}
+
 /* returns true to lock again, false to exit */
 static bool settings_menu(void)
 {
     static const char *const labels[M_COUNT] = {
-        "Exit to OS", "Lock Now", "Change Passcode",
+        "Exit to OS", "Lock Now", "Change Passcode", "Name",
         "Theme", "Clock", "Always-On Display", "Remove Passcode"
     };
     uint8_t sel = 0;
@@ -1253,6 +1609,14 @@ static bool settings_menu(void)
                             return true;
                         case M_PIN:
                             setup_pin();
+                            redraw = R_ALL;
+                            break;
+                        case M_NAME:
+                            if (name_editor(&changed)) {
+                                if (changed) save_settings();
+                                return true;    /* turned off or idle: lock */
+                            }
+                            if (changed) save_settings();
                             redraw = R_ALL;
                             break;
                         case M_REMOVE:

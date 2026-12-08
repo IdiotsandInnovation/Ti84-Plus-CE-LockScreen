@@ -21,8 +21,10 @@ A color lock screen for the TI-84 Plus CE, written in C with eZ80 assembly helpe
   The clock face uses the LCD's 1-bit-per-pixel mode, so the CPU can drop from 48 to
   6 MHz without garbling the picture. Any key brings back the full lock screen.
   Its look is customizable (settings → Always-On Display → `ENTER`): clock size, background
-  (black by default; the text is always white), position, brightness, which items to show (date, battery, "Locked"), and a preview. An unlocked settings menu left alone for 3 minutes
+  (black by default; the text is always white), position, brightness, which items to show (name, date, battery, "Locked"), and a preview. An unlocked settings menu left alone for 3 minutes
   locks itself instead of turning off.
+- A name of up to 20 characters shown under the clock (settings → Name). Type with the
+  calculator's ALPHA letters; `ALPHA` switches between ABC, abc and 123, `0` is a space.
 - Settings menu after unlocking: 7 color themes, 12/24-hour clock, always-on display,
   change or remove the passcode
 
