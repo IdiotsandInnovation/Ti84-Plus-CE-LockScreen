@@ -16,10 +16,10 @@ CXXFLAGS = -Wall -Wextra -Oz
 include $(shell cedev-config --makefile)
 
 # ----------------------------
-# Lock-Lite: blocky font only, no Font setting (bin/lite/LOCKLITE.8xp)
+# Lock-Lite: blocky font only, no Font setting (bin/LOCKLITE.8xp)
 # ----------------------------
 lite:
 	$(MAKE) NAME=LOCKLITE DESCRIPTION='"Color Lock Screen Lite"' \
-		CFLAGS="$(CFLAGS) -DLOCK_LITE=1" OBJDIR=obj/lite BINDIR=bin/lite
+		CFLAGS="$(CFLAGS) -DLOCK_LITE=1" OBJDIR=obj/lite BINDIR=bin
 
 .PHONY: lite

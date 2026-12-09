@@ -23,6 +23,7 @@
 #include <sys/timers.h>
 #include <ti/getcsc.h>
 #include <ti/screen.h>
+#include <usbdrvce.h>
 
 /* ---- assembly routines (lowlevel.asm) ------------------------------------- */
 unsigned int lock_hash(const void *data, uint8_t len, unsigned int seed);
@@ -148,6 +149,19 @@ static void aod_defaults(void)
 }
 static uint8_t saved_backlight;
 static bool second_armed;    /* [2nd] pressed, waiting for [ON] */
+static bool alpha_armed;     /* [ALPHA] pressed, waiting for [ON] */
+
+/* "2nd" / "ALPHA" tag state, to notice when the status bar needs redrawing */
+static uint8_t armed_state(void)
+{
+    return (uint8_t)(second_armed | alpha_armed << 1);
+}
+
+/* USB host ("power bank") mode, toggled with [ALPHA][ON]; see usb_host_start */
+static bool usb_host_on;
+static bool usb_status_dirty;       /* icon needs redrawing */
+static uint8_t usb_devices;         /* devices attached to our port */
+static bool usb_overcurrent;
 
 /* ---- tiny helpers ------------------------------------------------------ */
 
@@ -738,11 +752,13 @@ static bool is_charging(uint8_t bits)
 static bool power_changed(void)
 {
     static uint8_t last = 0xFF;
+    bool usb = usb_status_dirty;    /* USB host mode icon changed */
+    usb_status_dirty = false;
     uint8_t now = power_bits();
-    if (now == last) return false;
+    if (now == last) return usb;
     bool first = last == 0xFF;
     last = now;
-    return !first;
+    return usb || !first;
 }
 
 static uint8_t battery_level(uint8_t bits)
@@ -798,6 +814,31 @@ static void format_date(char *buf)
     put_uint(p, day);
 }
 
+/* USB icon colour: what the power-bank port is doing. */
+static uint8_t usb_icon_color(void)
+{
+    if (usb_overcurrent) return C_ERROR;                    /* device drew too much */
+    if (usb_GetRole() & USB_ROLE_DEVICE) return C_SOFT;     /* no OTG adapter: no power out */
+    return usb_devices ? C_OK : C_WHITE;                    /* powering / waiting */
+}
+
+/* The USB trident, 17 x 11, top-left at (x, y). */
+static void draw_usb_icon(int x, int y, uint8_t color)
+{
+    gfx_SetColor(color);
+    gfx_FillRectangle_NoClip(x, y + 4, 3, 3);              /* plug end */
+    gfx_HorizLine_NoClip(x + 2, y + 5, 12);                 /* stem */
+    gfx_FillTriangle_NoClip(x + 13, y + 2, x + 16, y + 5, x + 13, y + 8);
+    gfx_Line_NoClip(x + 5, y + 5, x + 8, y + 1);            /* upper branch */
+    gfx_HorizLine_NoClip(x + 8, y + 1, 3);
+    gfx_FillRectangle_NoClip(x + 10, y, 3, 3);              /* square end */
+    gfx_Line_NoClip(x + 7, y + 5, x + 10, y + 9);           /* lower branch */
+    gfx_HorizLine_NoClip(x + 10, y + 9, 2);
+    gfx_FillCircle_NoClip(x + 12, y + 9, 1);                /* round end */
+}
+
+#define USB_ICON_X (GFX_LCD_WIDTH - 60)     /* left of the battery and its "+" */
+
 static void draw_status_bar(void)
 {
     char buf[32];
@@ -808,11 +849,15 @@ static void draw_status_bar(void)
     text_color(C_WHITE);
     gfx_PrintStringXY(buf, 8, 8);
     draw_battery(GFX_LCD_WIDTH - 32, 6);
-    if (second_armed) {
+    if (usb_host_on) draw_usb_icon(USB_ICON_X, 6, usb_icon_color());
+    const char *tag = second_armed ? "2nd" : alpha_armed ? "ALPHA" : NULL;
+    if (tag) {
+        int w = (int)strlen(tag) * 8 + 4;
+        int tx = USB_ICON_X - 4 - w;            /* ends left of the USB icon */
         gfx_SetColor(C_ACCENT);
-        gfx_FillRectangle_NoClip(GFX_LCD_WIDTH - 72, 5, 28, 13);
+        gfx_FillRectangle_NoClip(tx, 5, w, 13);
         text_color(C_DARK);
-        gfx_PrintStringXY("2nd", GFX_LCD_WIDTH - 70, 8);
+        gfx_PrintStringXY(tag, tx + 2, 8);
     }
 }
 
@@ -996,6 +1041,7 @@ static uint8_t *aod_render(void)
         /* same spot as the lock screen's status bar; packs to the 1 bit */
         draw_battery(GFX_LCD_WIDTH - 32, 6);
     }
+    if (usb_host_on) draw_usb_icon(USB_ICON_X, 6, 1);     /* packs to the 1 bit */
     if (show_lock) {
         print_centered("Locked", GFX_LCD_HEIGHT - 18);
     }
@@ -1072,7 +1118,9 @@ static void aod_enter(void)
     lcd_Palette[1] = gfx_RGBTo1555(255, 255, 255);           /* text: white */
     lcd_BacklightLevel = (uint8_t)(saved_backlight + (255 - saved_backlight) *
                          toward_dark[cfg.aod_bright] / out_of[cfg.aod_bright]);
-    boot_Set6MHzModeI();            /* safe now: LCD needs 1/8 the bandwidth */
+    /* safe now: LCD needs 1/8 the bandwidth. Not while the USB host is
+       running: its driver needs the CPU at full speed. */
+    if (!usb_host_on) boot_Set6MHzModeI();
     aod_active = true;
 }
 
@@ -1114,13 +1162,72 @@ static void aod_exit(void)
     }
 }
 
+/* ---- USB host ("power bank") mode -------------------------------------- */
+
+/*
+ * [ALPHA][ON] starts usbdrvce. With an OTG adapter (micro-A end) in the
+ * calculator, it becomes the USB host and puts 5 V on the port, so a device
+ * plugged in draws power from the calculator's battery. Devices aren't
+ * enumerated: the port just stays powered. With an ordinary cable (to a
+ * computer or charger) the calculator is the device and gives no power; the
+ * icon turns grey to show that.
+ */
+static usb_error_t usb_event(usb_event_t event, void *event_data,
+                             usb_callback_data_t *data)
+{
+    (void)event_data;
+    (void)data;
+    switch (event) {
+        case USB_DEVICE_CONNECTED_EVENT:
+            usb_devices++;
+            break;
+        case USB_DEVICE_DISCONNECTED_EVENT:
+            if (usb_devices) usb_devices--;
+            break;
+        case USB_DEVICE_OVERCURRENT_ACTIVATED_EVENT:
+            usb_overcurrent = true;
+            break;
+        case USB_DEVICE_OVERCURRENT_DEACTIVATED_EVENT:
+            usb_overcurrent = false;
+            break;
+        case USB_ROLE_CHANGED_EVENT:
+            usb_devices = 0;
+            break;
+        default:
+            return USB_SUCCESS;
+    }
+    usb_status_dirty = true;
+    return USB_SUCCESS;
+}
+
+static void usb_host_start(void)
+{
+    usb_devices = 0;
+    usb_overcurrent = false;
+    /* the C heap rather than the OS's: keeps clear of the OS's own use */
+    usb_Init(usb_event, NULL, NULL,
+             (USB_DEFAULT_INIT_FLAGS & ~USB_USE_OS_HEAP) | USB_USE_C_HEAP);
+    usb_host_on = true;             /* usb_Cleanup is due even if Init failed */
+    usb_status_dirty = true;
+}
+
+static void usb_host_stop(void)
+{
+    usb_Cleanup();
+    usb_host_on = false;
+    usb_status_dirty = true;
+}
+
 /* Turn the calculator "off" until [ON] is pressed (see lowlevel.asm). */
 static void power_off(void)
 {
-    second_armed = false;
+    bool host = usb_host_on;
+    second_armed = alpha_armed = false;
     undim();                        /* lock_power_off restores this level */
     if (aod_closing) aod_restore_lcd();     /* don't turn off mid-handoff */
+    if (host) usb_host_stop();      /* the CPU halts while off: pause it */
     lock_power_off();               /* returns when ON is pressed again */
+    if (host) usb_host_start();
     apply_theme();                  /* re-send the palette after the LCD restart */
     while (os_GetCSC()) ;           /* drop keys pressed while off */
     tick();
@@ -1135,9 +1242,15 @@ static bool handle_power(uint8_t key)
 {
     if (key == sk_2nd) {
         second_armed = !second_armed;
+        alpha_armed = false;
         return false;
     }
-    if (key) second_armed = false;
+    if (key == sk_Alpha) {          /* [ALPHA][ON]: USB host mode (idle_update) */
+        alpha_armed = !alpha_armed;
+        second_armed = false;
+        return false;
+    }
+    if (key) second_armed = alpha_armed = false;
     if (!second_armed || !kb_On) return false;
     power_off();
     return true;
@@ -1177,18 +1290,26 @@ static bool on_pressed(void)
 static uint8_t idle_update(uint8_t key)
 {
     tick();
+    if (usb_host_on) usb_HandleEvents();
     if (handle_power(key)) return IDLE_POWERED;     /* [2nd][ON] */
     if (on_pressed()) {
-        /* [ON] by itself (with [2nd] it was handled just above) */
         last_input = uptime;
+        if (alpha_armed) {          /* [ALPHA][ON]: toggle USB host mode */
+            alpha_armed = false;
+            if (usb_host_on) usb_host_stop();
+            else usb_host_start();
+            return IDLE_NONE;
+        }
+        /* [ON] by itself (with [2nd] it was handled just above) */
         return IDLE_ON;
     }
     if (key) {
         last_input = uptime;
         if (dimmed) {
             undim();
-            /* [2nd] still counts, so [2nd][ON] works from a dimmed screen */
-            if (key != sk_2nd) return IDLE_WOKE;
+            /* [2nd]/[ALPHA] still count, so [2nd][ON] / [ALPHA][ON] work
+               from a dimmed screen */
+            if (key != sk_2nd && key != sk_Alpha) return IDLE_WOKE;
         }
         return IDLE_NONE;
     }
@@ -1230,10 +1351,10 @@ static uint8_t prompt_new_pin(const char *title, char *out)
         uint8_t key = os_GetCSC();
         uint8_t d = key_to_digit(key);
 
-        bool prev_armed = second_armed;
+        uint8_t prev_armed = armed_state();
         uint8_t ev = idle_update(key);
         /* [2nd] toggles 2nd and any other key clears it: redraw the tag */
-        if (second_armed != prev_armed) redraw |= R_STATUS;
+        if (armed_state() != prev_armed) redraw |= R_STATUS;
         if (power_changed()) redraw |= R_STATUS;   /* charger plugged/unplugged */
         if (ev == IDLE_POWERED) redraw = R_ALL;
         if (ev != IDLE_NONE) continue;
@@ -1460,11 +1581,11 @@ static void lock_screen(void)
         uint8_t key = os_GetCSC();
         bool submit = false;
 
-        bool prev_armed = second_armed;
+        uint8_t prev_armed = armed_state();
         bool was_aod = aod_active;
         uint8_t ev = idle_update(key);
         /* [2nd] toggles 2nd and any other key clears it: redraw the tag */
-        if (second_armed != prev_armed) redraw |= R_STATUS;
+        if (armed_state() != prev_armed) redraw |= R_STATUS;
         if (power_changed()) redraw |= R_STATUS;   /* charger plugged/unplugged */
         if (was_aod && !aod_active) redraw = R_ALL;    /* left the clock face */
 
@@ -1720,9 +1841,9 @@ static bool aod_settings_menu(bool *changed)
     for (;;) {
         uint8_t key = os_GetCSC();
 
-        bool prev_armed = second_armed;
+        uint8_t prev_armed = armed_state();
         uint8_t ev = idle_update(key);
-        if (second_armed != prev_armed) redraw |= R_STATUS;
+        if (armed_state() != prev_armed) redraw |= R_STATUS;
         if (power_changed()) redraw |= R_STATUS;
         if (ev == IDLE_ON) aod_requested = true;
         if (ev == IDLE_POWERED || ev == IDLE_ON) return true;
@@ -1851,9 +1972,9 @@ static bool name_editor(bool *changed)
     for (;;) {
         uint8_t key = os_GetCSC();
 
-        bool prev_armed = second_armed;
+        uint8_t prev_armed = armed_state();
         uint8_t ev = idle_update(key);
-        if (second_armed != prev_armed) redraw |= R_STATUS;
+        if (armed_state() != prev_armed) redraw |= R_STATUS;
         if (power_changed()) redraw |= R_STATUS;
         if (ev == IDLE_ON) aod_requested = true;
         if (ev == IDLE_POWERED || ev == IDLE_ON) return true;
@@ -1995,10 +2116,10 @@ static bool settings_menu(void)
     for (;;) {
         uint8_t key = os_GetCSC();
 
-        bool prev_armed = second_armed;
+        uint8_t prev_armed = armed_state();
         uint8_t ev = idle_update(key);
         /* [2nd] toggles 2nd and any other key clears it: redraw the tag */
-        if (second_armed != prev_armed) redraw |= R_STATUS;
+        if (armed_state() != prev_armed) redraw |= R_STATUS;
         if (power_changed()) redraw |= R_STATUS;   /* charger plugged/unplugged */
         if (ev == IDLE_POWERED || ev == IDLE_ON) {
             if (changed) save_settings();
@@ -2151,6 +2272,7 @@ int main(void)
 
 done:
 
+    if (usb_host_on) usb_host_stop();   /* required before exiting */
     undim();
     gfx_End();
     return 0;

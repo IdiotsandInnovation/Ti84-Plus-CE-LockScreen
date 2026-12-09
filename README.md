@@ -25,6 +25,11 @@ A color lock screen for the TI-84 Plus CE, written in C with eZ80 assembly helpe
   locks itself instead of turning off.
 - A name of up to 20 characters shown under the clock (settings → Name). Type with the
   calculator's ALPHA letters; `ALPHA` switches between ABC, abc and 123, `0` is a space.
+- USB host ("power bank") mode with `ALPHA`, `ON`: with an OTG adapter in the calculator's
+  USB port, a connected device draws power from the calculator. A USB icon next to the
+  battery shows the state: white = waiting, green = powering a device, grey = no OTG
+  adapter (an ordinary cable makes the calculator the device, so no power goes out),
+  red = overcurrent. Needs the USBDRVCE library (part of the CE C libraries).
 - Settings menu after unlocking: 7 color themes, 12/24-hour clock, always-on display,
   change or remove the passcode
 
@@ -38,6 +43,7 @@ A color lock screen for the TI-84 Plus CE, written in C with eZ80 assembly helpe
 | `ENTER` | unlock | select |
 | `2nd`, `ON` | turn off (wakes locked) | turn off (wakes locked) |
 | `ON` | show the always-on clock face, which stays up (no auto-off) until `ON` or any key | lock and show the clock face |
+| `ALPHA`, `ON` | USB host (power bank) mode on/off | same |
 | arrows | | move / change the theme and clock format |
 
 1. Run `prgmLOCK`. On the first run it asks for a new passcode twice.
@@ -48,7 +54,7 @@ A color lock screen for the TI-84 Plus CE, written in C with eZ80 assembly helpe
 
 ```sh
 make            # produces bin/LOCK.8xp
-make lite       # produces bin/lite/LOCKLITE.8xp: "Lock-Lite", blocky font only, no Font setting
+make lite       # produces bin/LOCKLITE.8xp: "Lock-Lite", blocky font only, no Font setting
 ```
 
 Send `bin/LOCK.8xp` to the calculator with TI Connect CE or TiLP. It's built to go straight
