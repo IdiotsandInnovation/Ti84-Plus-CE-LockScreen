@@ -31,6 +31,14 @@ void lock_power_off(void);
 void lock_pack_1bpp(uint8_t *buf);
 
 /* ---- configuration ----------------------------------------------------- */
+
+/*
+ * LOCK_LITE=1 builds the "Lock-Lite" program (make lite): only the blocky
+ * font, no Font row in settings, no capture of the calculator's own font.
+ */
+#ifndef LOCK_LITE
+#define LOCK_LITE 0
+#endif
 #define APPVAR_NAME     "LockScr"
 #define SETTINGS_MAGIC  0x4C434B31 /* "LCK1" */
 #define PIN_MIN         4
@@ -93,7 +101,9 @@ typedef struct {
 } settings_t;
 
 enum { FONT_BLOCKY, FONT_STANDARD, NUM_FONTS };
+#if !LOCK_LITE
 static const char *const font_names[NUM_FONTS] = { "Blocky", "Standard" };
+#endif
 
 #define AOD_SHOW_DATE     (1 << 0)
 #define AOD_SHOW_BATTERY  (1 << 1)
@@ -505,6 +515,8 @@ static void draw_ampm(const char *suffix, int x, int y, int h, uint8_t color)
     line_draw(suffix, x, y, h, color);
 }
 
+#if !LOCK_LITE
+
 /* ---- the calculator's own font ("Standard") --------------------------- */
 
 /*
@@ -616,6 +628,17 @@ static void std_draw(const char *str, int x, int y, int h, uint8_t color)
     }
 }
 
+#else   /* Lock-Lite: blocky font only */
+
+static bool std_font_ready(void) { return false; }
+static int std_width(const char *str, int h) { (void)str; (void)h; return 0; }
+static void std_draw(const char *str, int x, int y, int h, uint8_t color)
+{
+    (void)str; (void)x; (void)y; (void)h; (void)color;
+}
+
+#endif
+
 /* ---- display text (Font setting) --------------------------------------- */
 
 /*
@@ -672,17 +695,24 @@ static uint8_t weekday(uint16_t y, uint8_t m, uint8_t d)
 }
 
 /*
- * Battery level and charging state. Both are cheap reads, so they're read
- * fresh every time the battery is drawn.
+ * Charging state: cheap reads, done every time the battery is drawn.
  *
- * The level comes from the OS's saved reading, os_BatteryStatus, and not
- * from boot_GetBatteryStatus: measuring the voltage reconfigures the power
- * and GPIO ports (00h, 07h, 09h, 0Ah), which the OS's background charger code
- * puts back. That code doesn't run while a program is open, so after one
- * measurement the "external power" input stopped updating and the charging
- * icon froze. A program can't fix the ports itself: any OUT to them from
- * program code resets the calculator.
+ * Battery level: the OS keeps os_BatteryStatus fresh only while no program
+ * runs, so during a long lock it goes stale. The program measures it itself
+ * with boot_GetBatteryStatus, but sparingly: measuring the voltage
+ * reconfigures the power and GPIO ports (00h, 07h, 09h, 0Ah), which only the
+ * OS's background charger code puts back, and right after a measurement the
+ * charging inputs can stop updating. (A program can't fix the ports itself:
+ * any OUT to them from program code resets the calculator.) So:
+ *   - at startup, the OS's reading (fresh: the OS just had control);
+ *   - then a measurement every BATT_MEASURE_SECONDS, only while running on
+ *     battery (no cable), when there's no charging state to disturb;
+ *   - each reading is written back to os_BatteryStatus for the OS.
  */
+#define BATT_MEASURE_SECONDS 300
+
+static uint8_t batt_level = 0xFF;   /* 0..4; 0xFF = not read yet */
+static unsigned int batt_time;      /* uptime of the last reading */
 
 /* Bit 0 = external power present (port 0Fh bit 6), bit 1 = charger active. */
 static uint8_t power_bits(void)
@@ -715,11 +745,24 @@ static bool power_changed(void)
     return !first;
 }
 
+static uint8_t battery_level(uint8_t bits)
+{
+    if (batt_level == 0xFF) {
+        batt_level = os_BatteryStatus;          /* fresh at startup */
+        batt_time = uptime;
+    } else if (uptime - batt_time >= BATT_MEASURE_SECONDS && bits == 0) {
+        batt_level = boot_GetBatteryStatus();   /* on battery: measure */
+        os_BatteryStatus = batt_level;
+        batt_time = uptime;
+    }
+    return batt_level > 4 ? 4 : batt_level;
+}
+
 static void draw_battery(int x, int y)
 {
-    uint8_t level = os_BatteryStatus;   /* 0..4, kept by the OS */
-    bool charging = is_charging(power_bits());
-    if (level > 4) level = 4;
+    uint8_t bits = power_bits();
+    bool charging = is_charging(bits);
+    uint8_t level = battery_level(bits);
     uint8_t fill = level <= 1 ? C_ERROR : C_WHITE;
 
     gfx_SetColor(C_WHITE);
@@ -1566,8 +1609,11 @@ static void lock_screen(void)
 
 /* ---- settings menu (shown after unlocking) ----------------------------- */
 
-enum { M_EXIT, M_LOCK, M_PIN, M_NAME, M_FONT, M_THEME, M_CLOCK, M_AOD, M_REMOVE,
-       M_COUNT };
+enum { M_EXIT, M_LOCK, M_PIN, M_NAME,
+#if !LOCK_LITE
+       M_FONT,
+#endif
+       M_THEME, M_CLOCK, M_AOD, M_REMOVE, M_COUNT };
 
 /* "< value >" for a row that can be changed with the arrow keys */
 static const char *arrows(char *buf, const char *value)
@@ -1609,14 +1655,17 @@ static void draw_list(const char *const *labels, const char *const *values,
 
 static void draw_menu(const char *const labels[M_COUNT], uint8_t sel)
 {
-    char theme[16], font[16];
+    char theme[16];
     const char *values[M_COUNT] = { 0 };
+#if !LOCK_LITE
+    char font[16];
     values[M_FONT]  = arrows(font, font_names[cfg.font]);
+#endif
     values[M_THEME] = arrows(theme, themes[cfg.theme].name);
     values[M_CLOCK] = cfg.clock24 ? "< 24-hour >" : "< 12-hour >";
     values[M_AOD]   = cfg.always_on ? "On >" : "Off >";   /* [ENTER] opens its settings */
     values[M_NAME]  = cfg.name[0] ? cfg.name : "(none) >";
-    draw_list(labels, values, M_COUNT, sel, 54, 17, M_REMOVE);
+    draw_list(labels, values, M_COUNT, sel, 54, M_COUNT > 8 ? 17 : 19, M_REMOVE);
 }
 
 /* ---- always-on display settings ---------------------------------------- */
@@ -1933,7 +1982,10 @@ static uint8_t confirm(const char *title, const char *line1, const char *line2)
 static bool settings_menu(void)
 {
     static const char *const labels[M_COUNT] = {
-        "Exit to OS", "Lock Now", "Change Passcode", "Name", "Font",
+        "Exit to OS", "Lock Now", "Change Passcode", "Name",
+#if !LOCK_LITE
+        "Font",
+#endif
         "Theme", "Clock", "Always-On Display", "Remove Passcode"
     };
     uint8_t sel = 0;
@@ -1980,10 +2032,12 @@ static bool settings_menu(void)
                     apply_theme();      /* palette swap recolors instantly */
                     changed = true;
                     redraw |= R_MENU;
+#if !LOCK_LITE
                 } else if (sel == M_FONT) {
                     cfg.font = cycle(cfg.font, NUM_FONTS, key == sk_Left);
                     changed = true;
                     redraw |= R_MENU;
+#endif
                 } else if (sel == M_CLOCK) {
                     cfg.clock24 = !cfg.clock24;
                     changed = true;
@@ -2076,7 +2130,9 @@ int main(void)
         aod_defaults();
     }
 
+#if !LOCK_LITE
     std_font_capture();             /* needs the OS's 16 bpp screen: before gfx_Begin */
+#endif
     gfx_Begin();
     gfx_SetDrawBuffer();
     gfx_SetTextTransparentColor(C_TRANSP);

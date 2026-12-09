@@ -48,6 +48,7 @@ A color lock screen for the TI-84 Plus CE, written in C with eZ80 assembly helpe
 
 ```sh
 make            # produces bin/LOCK.8xp
+make lite       # produces bin/lite/LOCKLITE.8xp: "Lock-Lite", blocky font only, no Font setting
 ```
 
 Send `bin/LOCK.8xp` to the calculator with TI Connect CE or TiLP. It's built to go straight
