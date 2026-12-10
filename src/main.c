@@ -60,7 +60,9 @@ void lock_pack_1bpp(uint8_t *buf);
 #define C_PANEL     69
 #define C_DARK      70
 #define C_SELECT    71
-#define NUM_COLORS  72
+#define C_TAG_2ND   72          /* "2nd" tag: light blue, whatever the theme */
+#define C_TAG_ALPHA 73          /* "ALPHA" tag: yellow-green */
+#define NUM_COLORS  74
 #define C_TRANSP    255
 
 typedef struct {
@@ -289,6 +291,8 @@ static void apply_theme(void)
     pal[C_PANEL]  = gfx_RGBTo1555(t->top[0] / 2, t->top[1] / 2, t->top[2] / 2);
     pal[C_DARK]   = gfx_RGBTo1555(20, 20, 30);
     pal[C_SELECT] = rgb(t->accent);
+    pal[C_TAG_2ND]   = gfx_RGBTo1555(90, 220, 255);    /* Ocean's accent */
+    pal[C_TAG_ALPHA] = gfx_RGBTo1555(170, 230, 50);
     gfx_SetPalette(pal, sizeof pal, 0);
 }
 
@@ -713,17 +717,19 @@ static uint8_t weekday(uint16_t y, uint8_t m, uint8_t d)
  *
  * Battery level: the OS keeps os_BatteryStatus fresh only while no program
  * runs, so during a long lock it goes stale. The program measures it itself
- * with boot_GetBatteryStatus, but sparingly: measuring the voltage
+ * with boot_GetBatteryStatus, not too often: measuring the voltage
  * reconfigures the power and GPIO ports (00h, 07h, 09h, 0Ah), which only the
  * OS's background charger code puts back, and right after a measurement the
- * charging inputs can stop updating. (A program can't fix the ports itself:
- * any OUT to them from program code resets the calculator.) So:
+ * charging inputs may be slow to update. (A program can't fix the ports
+ * itself: any OUT to them from program code resets the calculator.) So:
  *   - at startup, the OS's reading (fresh: the OS just had control);
- *   - then a measurement every BATT_MEASURE_SECONDS, only while running on
- *     battery (no cable), when there's no charging state to disturb;
+ *   - a measurement whenever a cable is plugged in or pulled out;
+ *   - then every BATT_CHARGE_SECONDS while on external power (the level
+ *     climbs) and every BATT_MEASURE_SECONDS on battery;
  *   - each reading is written back to os_BatteryStatus for the OS.
  */
 #define BATT_MEASURE_SECONDS 300
+#define BATT_CHARGE_SECONDS  60
 
 static uint8_t batt_level = 0xFF;   /* 0..4; 0xFF = not read yet */
 static unsigned int batt_time;      /* uptime of the last reading */
@@ -763,15 +769,46 @@ static bool power_changed(void)
 
 static uint8_t battery_level(uint8_t bits)
 {
+    static uint8_t last_bits;
     if (batt_level == 0xFF) {
         batt_level = os_BatteryStatus;          /* fresh at startup */
         batt_time = uptime;
-    } else if (uptime - batt_time >= BATT_MEASURE_SECONDS && bits == 0) {
-        batt_level = boot_GetBatteryStatus();   /* on battery: measure */
+        last_bits = bits;
+    } else if (bits != last_bits ||
+               uptime - batt_time >= (bits ? BATT_CHARGE_SECONDS : BATT_MEASURE_SECONDS)) {
+        batt_level = boot_GetBatteryStatus();
         os_BatteryStatus = batt_level;
         batt_time = uptime;
+        last_bits = bits;
     }
     return batt_level > 4 ? 4 : batt_level;
+}
+
+/* Lightning bolt, 8 x 12 pixel art (bit 7 = leftmost), top-left at (x, y).
+   The bottom half is the top half rotated 180 degrees; each end is a single
+   pixel. */
+static void draw_bolt(int x, int y, uint8_t color)
+{
+    static const uint8_t rows[12] = {
+        0x02,   /* ......#. */
+        0x06,   /* .....##. */
+        0x0E,   /* ....###. */
+        0x1C,   /* ...###.. */
+        0x3C,   /* ..####.. */
+        0x7F,   /* .####### */
+        0xFE,   /* #######. */
+        0x3C,   /* ..####.. */
+        0x38,   /* ..###... */
+        0x70,   /* .###.... */
+        0x60,   /* .##..... */
+        0x40,   /* .#...... */
+    };
+    gfx_SetColor(color);
+    for (uint8_t r = 0; r < sizeof rows; r++) {
+        for (uint8_t c = 0; c < 8; c++) {
+            if (rows[r] & (0x80 >> c)) gfx_SetPixel(x + c, y + r);
+        }
+    }
 }
 
 static void draw_battery(int x, int y)
@@ -788,10 +825,8 @@ static void draw_battery(int x, int y)
         gfx_SetColor(fill);
         gfx_FillRectangle_NoClip(x + 2, y + 2, level * 18 / 4, 7);
     }
-    if (charging) {
-        text_color(C_OK);
-        gfx_PrintStringXY("+", x - 10, y + 2);
-    }
+    /* 3 px gaps: USB icon (charging spot) | bolt | battery */
+    if (charging) draw_bolt(x - 11, y - 1, C_OK);
 }
 
 /* "Monday, Dec 7" */
@@ -837,7 +872,17 @@ static void draw_usb_icon(int x, int y, uint8_t color)
     gfx_FillCircle_NoClip(x + 12, y + 9, 1);                /* round end */
 }
 
-#define USB_ICON_X (GFX_LCD_WIDTH - 60)     /* left of the battery and its "+" */
+/*
+ * USB icon spot: right next to the battery, or further left while charging
+ * so the lightning bolt fits between them.
+ */
+#define USB_ICON_X_CHARGING (GFX_LCD_WIDTH - 63)    /* 257-273, 3 px before the bolt */
+#define USB_ICON_X_NEXT     (GFX_LCD_WIDTH - 52)    /* 268-284, 3 px before the battery */
+
+static int usb_icon_x(void)
+{
+    return is_charging(power_bits()) ? USB_ICON_X_CHARGING : USB_ICON_X_NEXT;
+}
 
 static void draw_status_bar(void)
 {
@@ -849,12 +894,12 @@ static void draw_status_bar(void)
     text_color(C_WHITE);
     gfx_PrintStringXY(buf, 8, 8);
     draw_battery(GFX_LCD_WIDTH - 32, 6);
-    if (usb_host_on) draw_usb_icon(USB_ICON_X, 6, usb_icon_color());
+    if (usb_host_on) draw_usb_icon(usb_icon_x(), 6, usb_icon_color());
     const char *tag = second_armed ? "2nd" : alpha_armed ? "ALPHA" : NULL;
     if (tag) {
         int w = (int)strlen(tag) * 8 + 4;
-        int tx = USB_ICON_X - 4 - w;            /* ends left of the USB icon */
-        gfx_SetColor(C_ACCENT);
+        int tx = USB_ICON_X_CHARGING - 4 - w;   /* ends left of the icons */
+        gfx_SetColor(second_armed ? C_TAG_2ND : C_TAG_ALPHA);
         gfx_FillRectangle_NoClip(tx, 5, w, 13);
         text_color(C_DARK);
         gfx_PrintStringXY(tag, tx + 2, 8);
@@ -1041,7 +1086,7 @@ static uint8_t *aod_render(void)
         /* same spot as the lock screen's status bar; packs to the 1 bit */
         draw_battery(GFX_LCD_WIDTH - 32, 6);
     }
-    if (usb_host_on) draw_usb_icon(USB_ICON_X, 6, 1);     /* packs to the 1 bit */
+    if (usb_host_on) draw_usb_icon(usb_icon_x(), 6, 1);   /* packs to the 1 bit */
     if (show_lock) {
         print_centered("Locked", GFX_LCD_HEIGHT - 18);
     }
