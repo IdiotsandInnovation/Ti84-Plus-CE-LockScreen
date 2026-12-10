@@ -206,16 +206,14 @@ _lock_pack_1bpp:
 	ld	bc, 320 * 240 / 8
 .pack_byte:
 	push	bc
-	ld	bc, $0800		; b = 8 pixels, c = packed byte
-.pack_bit:
+	; 8 pixels, unrolled and branch-free: "add a, $FF" sets carry exactly
+	; when the pixel is non-zero; "rr c" shifts that bit in from the top
+	repeat 8
 	ld	a, (hl)
 	inc	hl
-	or	a, a			; clears carry; z if the pixel is 0
-	jr	z, .pack_zero
-	scf
-.pack_zero:
-	rr	c			; shift the pixel in from the top
-	djnz	.pack_bit
+	add	a, $FF
+	rr	c
+	end repeat
 	ld	a, c
 	ld	(de), a
 	inc	de

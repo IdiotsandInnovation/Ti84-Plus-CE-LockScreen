@@ -380,12 +380,15 @@ static void print_scaled(const char *str, int x, int y, uint8_t num, uint8_t den
     gfx_PrintStringXY(str, 0, 0);           /* <= 20 chars: fits in 160 px */
     lcd_LpBase = draw_target;
 
-    unsigned int w = gfx_GetStringWidth(str) * num / den;
-    unsigned int h = 8u * num / den;
-    for (unsigned int r = 0; r < h; r++) {
+    int w = (int)(gfx_GetStringWidth(str) * num / den);
+    int h = 8 * num / den;
+    /* clip to the screen so nothing is ever written outside the buffer */
+    int c0 = x < 0 ? -x : 0, c1 = x + w > GFX_LCD_WIDTH ? GFX_LCD_WIDTH - x : w;
+    int r0 = y < 0 ? -y : 0, r1 = y + h > GFX_LCD_HEIGHT ? GFX_LCD_HEIGHT - y : h;
+    for (int r = r0; r < r1; r++) {
         const uint8_t *src = text_scratch[r * den / num];
-        uint8_t *row = &dest[y + r][x];
-        for (unsigned int c = 0; c < w; c++) {
+        uint8_t *row = dest[y + r] + x;
+        for (int c = c0; c < c1; c++) {
             if (src[c * den / num]) row[c] = color;
         }
     }
@@ -758,13 +761,11 @@ static bool is_charging(uint8_t bits)
 static bool power_changed(void)
 {
     static uint8_t last = 0xFF;
-    bool usb = usb_status_dirty;    /* USB host mode icon changed */
-    usb_status_dirty = false;
     uint8_t now = power_bits();
-    if (now == last) return usb;
+    if (now == last) return false;
     bool first = last == 0xFF;
     last = now;
-    return usb || !first;
+    return !first;
 }
 
 static uint8_t battery_level(uint8_t bits)
@@ -964,11 +965,15 @@ static void draw_padlock(int cx, int cy, uint8_t color, uint8_t lift)
     int acy = cy - lift;                    /* centre of the arc */
 
     gfx_SetColor(color);
+    /* the arc: per row, the columns with 72 <= dx^2 + dy^2 <= 156, drawn as
+       two mirrored spans */
     for (int dy = -12; dy <= 0; dy++) {
-        for (int dx = -12; dx <= 12; dx++) {
-            int d2 = dx * dx + dy * dy;
-            if (d2 >= 72 && d2 <= 156) gfx_SetPixel(cx + dx, acy + dy);
-        }
+        int dy2 = dy * dy, in = 0, out = 12;
+        while (in * in + dy2 < 72) in++;
+        while (out * out + dy2 > 156) out--;
+        if (in > out) continue;
+        gfx_HorizLine(cx - out, acy + dy, out - in + 1);
+        gfx_HorizLine(cx + in, acy + dy, out - in + 1);
     }
     if (lift) {
         int gap = lift < 5 ? lift : 5;      /* how far the left leg is out */
@@ -1169,13 +1174,6 @@ static void aod_enter(void)
     aod_active = true;
 }
 
-/*
- * The lock screen sets this: when it wakes from the clock face, the face stays
- * up until the full lock screen has been drawn off-screen, then end_frame
- * switches straight to it (no blank or half-drawn frames in between).
- */
-static bool aod_handoff;
-
 /* Switch the LCD back to 8 bpp now, blank until something is drawn. */
 static void aod_restore_lcd(void)
 {
@@ -1196,15 +1194,17 @@ static void aod_show_frame(uint8_t *frame)
     aod_closing = false;
 }
 
+/*
+ * Leaving the clock face: it stays up until the next full screen has been
+ * drawn off-screen, then end_frame switches straight to it (no blank or
+ * half-drawn frames in between). Every place the clock face can be left from
+ * draws a full screen next; power_off and the exit path restore it directly.
+ */
 static void aod_exit(void)
 {
     boot_Set48MHzModeI();           /* full speed before going back to 8 bpp */
     aod_active = false;
-    if (aod_handoff) {
-        aod_closing = true;         /* the next full frame switches the LCD back */
-    } else {
-        aod_restore_lcd();
-    }
+    aod_closing = true;
 }
 
 /* ---- USB host ("power bank") mode -------------------------------------- */
@@ -1332,7 +1332,46 @@ static bool on_pressed(void)
     return edge;
 }
 
+static uint8_t idle_step(uint8_t key);
+
+/*
+ * Status bar needs redrawing: the 2nd/ALPHA tag changed, power or USB state
+ * changed, or a new minute (date, battery). Screens collect it with
+ * take_status_redraw().
+ */
+static bool status_redraw;
+
+static bool take_status_redraw(void)
+{
+    bool r = status_redraw;
+    status_redraw = false;
+    return r;
+}
+
 static uint8_t idle_update(uint8_t key)
+{
+    static uint8_t checked_sec = 0xFF, shown_min = 0xFF;
+    uint8_t armed = armed_state();
+    uint8_t ev = idle_step(key);
+    if (armed_state() != armed) status_redraw = true;
+    if (usb_status_dirty) {
+        usb_status_dirty = false;
+        status_redraw = true;
+    }
+    /* the charging inputs only change every ~1.5 min anyway: once a second
+       is plenty, and saves two boot calls on every pass of every loop */
+    if (rtc_Seconds != checked_sec) {
+        checked_sec = rtc_Seconds;
+        if (power_changed()) status_redraw = true;
+        if (rtc_Minutes != shown_min) {
+            if (shown_min != 0xFF) status_redraw = true;
+            shown_min = rtc_Minutes;
+        }
+    }
+    return ev;
+}
+
+static uint8_t idle_step(uint8_t key)
 {
     tick();
     if (usb_host_on) usb_HandleEvents();
@@ -1396,11 +1435,8 @@ static uint8_t prompt_new_pin(const char *title, char *out)
         uint8_t key = os_GetCSC();
         uint8_t d = key_to_digit(key);
 
-        uint8_t prev_armed = armed_state();
         uint8_t ev = idle_update(key);
-        /* [2nd] toggles 2nd and any other key clears it: redraw the tag */
-        if (armed_state() != prev_armed) redraw |= R_STATUS;
-        if (power_changed()) redraw |= R_STATUS;   /* charger plugged/unplugged */
+        if (take_status_redraw()) redraw |= R_STATUS;   /* tags, power, USB, minute */
         if (ev == IDLE_POWERED) redraw = R_ALL;
         if (ev != IDLE_NONE) continue;
 
@@ -1612,7 +1648,6 @@ static uint8_t fails;
 
 static void lock_screen(void)
 {
-    aod_handoff = true;             /* waking from the clock face: see aod_exit */
     char entry[PIN_MAX];
     uint8_t n = 0;
     uint8_t redraw = R_ALL;
@@ -1626,12 +1661,9 @@ static void lock_screen(void)
         uint8_t key = os_GetCSC();
         bool submit = false;
 
-        uint8_t prev_armed = armed_state();
         bool was_aod = aod_active;
         uint8_t ev = idle_update(key);
-        /* [2nd] toggles 2nd and any other key clears it: redraw the tag */
-        if (armed_state() != prev_armed) redraw |= R_STATUS;
-        if (power_changed()) redraw |= R_STATUS;   /* charger plugged/unplugged */
+        if (take_status_redraw()) redraw |= R_STATUS;   /* tags, power, USB, minute */
         if (was_aod && !aod_active) redraw = R_ALL;    /* left the clock face */
 
         if (ev == IDLE_POWERED) {
@@ -1684,7 +1716,6 @@ static void lock_screen(void)
             if (ok) {
                 fails = 0;
                 unlock_animation(n);
-                aod_handoff = false;
                 return;
             }
             if (fails < 250) fails++;
@@ -1871,7 +1902,9 @@ static void aod_preview(void)
 {
     while (os_GetCSC()) ;
     aod_enter();
-    while (!os_GetCSC()) ;
+    while (!os_GetCSC()) {
+        if (usb_host_on) usb_HandleEvents();
+    }
     undim();                        /* leaves the clock face, restores brightness */
     tick();
     last_input = uptime;
@@ -1886,10 +1919,8 @@ static bool aod_settings_menu(bool *changed)
     for (;;) {
         uint8_t key = os_GetCSC();
 
-        uint8_t prev_armed = armed_state();
         uint8_t ev = idle_update(key);
-        if (armed_state() != prev_armed) redraw |= R_STATUS;
-        if (power_changed()) redraw |= R_STATUS;
+        if (take_status_redraw()) redraw |= R_STATUS;   /* tags, power, USB, minute */
         if (ev == IDLE_ON) aod_requested = true;
         if (ev == IDLE_POWERED || ev == IDLE_ON) return true;
         if (ev == IDLE_WOKE) continue;
@@ -2017,10 +2048,8 @@ static bool name_editor(bool *changed)
     for (;;) {
         uint8_t key = os_GetCSC();
 
-        uint8_t prev_armed = armed_state();
         uint8_t ev = idle_update(key);
-        if (armed_state() != prev_armed) redraw |= R_STATUS;
-        if (power_changed()) redraw |= R_STATUS;
+        if (take_status_redraw()) redraw |= R_STATUS;   /* tags, power, USB, minute */
         if (ev == IDLE_ON) aod_requested = true;
         if (ev == IDLE_POWERED || ev == IDLE_ON) return true;
         if (ev == IDLE_WOKE) continue;
@@ -2161,11 +2190,8 @@ static bool settings_menu(void)
     for (;;) {
         uint8_t key = os_GetCSC();
 
-        uint8_t prev_armed = armed_state();
         uint8_t ev = idle_update(key);
-        /* [2nd] toggles 2nd and any other key clears it: redraw the tag */
-        if (armed_state() != prev_armed) redraw |= R_STATUS;
-        if (power_changed()) redraw |= R_STATUS;   /* charger plugged/unplugged */
+        if (take_status_redraw()) redraw |= R_STATUS;   /* tags, power, USB, minute */
         if (ev == IDLE_POWERED || ev == IDLE_ON) {
             if (changed) save_settings();
             if (ev == IDLE_ON) aod_requested = true;
@@ -2319,6 +2345,7 @@ done:
 
     if (usb_host_on) usb_host_stop();   /* required before exiting */
     undim();
+    if (aod_closing) aod_restore_lcd();
     gfx_End();
     return 0;
 }
