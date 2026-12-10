@@ -32,7 +32,7 @@ A color lock screen for the TI-84 Plus CE, written in C with eZ80 assembly helpe
   red = overcurrent. Needs the USBDRVCE library (part of the CE C libraries).
 - Settings menu after unlocking: 7 color themes, 12/24-hour clock, always-on display,
   change or remove the passcode
-# Note: The calculator can output very little power (Like 500mAh MAX). Don't expect it to be able to charge your phone or even power your Arduino.
+#### Note: The calculator can output very little power (Like 500mAh MAX). Don't expect it to be able to charge your phone or even power your Arduino.
 
 ## Usage
 
