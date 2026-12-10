@@ -361,6 +361,27 @@ static void print_centered(const char *s, int y)
  */
 static uint8_t text_scratch_raw[8 * GFX_LCD_WIDTH + 7];
 
+/*
+ * Nearest-neighbour source index for each target index: map[i] = i * den /
+ * num, built by stepping a quotient/remainder instead of dividing (division
+ * is slow on the eZ80, and this used to run for every pixel).
+ */
+static uint8_t col_map[GFX_LCD_WIDTH];
+static uint8_t row_map[GFX_LCD_HEIGHT];
+
+static void build_map(uint8_t *map, int count, unsigned int num, unsigned int den)
+{
+    unsigned int q = 0, r = 0;
+    for (int i = 0; i < count; i++) {
+        map[i] = (uint8_t)q;
+        r += den;
+        while (r >= num) {
+            r -= num;
+            q++;
+        }
+    }
+}
+
 static uint8_t (*scratch_strip(void))[GFX_LCD_WIDTH]
 {
     return (uint8_t (*)[GFX_LCD_WIDTH])(((uint24_t)text_scratch_raw + 7) & ~(uint24_t)7);
@@ -385,11 +406,14 @@ static void print_scaled(const char *str, int x, int y, uint8_t num, uint8_t den
     /* clip to the screen so nothing is ever written outside the buffer */
     int c0 = x < 0 ? -x : 0, c1 = x + w > GFX_LCD_WIDTH ? GFX_LCD_WIDTH - x : w;
     int r0 = y < 0 ? -y : 0, r1 = y + h > GFX_LCD_HEIGHT ? GFX_LCD_HEIGHT - y : h;
+    if (c1 <= c0 || r1 <= r0) return;
+    build_map(col_map, c1, num, den);
+    build_map(row_map, r1, num, den);
     for (int r = r0; r < r1; r++) {
-        const uint8_t *src = text_scratch[r * den / num];
+        const uint8_t *src = text_scratch[row_map[r]];
         uint8_t *row = dest[y + r] + x;
         for (int c = c0; c < c1; c++) {
-            if (src[c * den / num]) row[c] = color;
+            if (src[col_map[c]]) row[c] = color;
         }
     }
 }
@@ -629,17 +653,21 @@ static void std_draw(const char *str, int x, int y, int h, uint8_t color)
     int rows = (int)(sf_h * num / den);
     unsigned int pen = 0;                        /* in source pixels */
 
+    if (rows > GFX_LCD_HEIGHT) rows = GFX_LCD_HEIGHT;
+    build_map(row_map, rows, num, den);         /* no division per pixel */
+    build_map(col_map, GFX_LCD_WIDTH, num, den);
     for (const char *p = str; *p; p++) {
         uint8_t i = sf_index(*p);
         int gx = x + (int)(pen * num / den);
         int gw = (int)((pen + sf_adv[i]) * num / den) - (int)(pen * num / den);
+        if (gw > GFX_LCD_WIDTH) gw = GFX_LCD_WIDTH;
         for (int dy = 0; dy < rows; dy++) {
             int yy = y0 + dy;
             if (yy < 0 || yy >= GFX_LCD_HEIGHT) continue;
-            uint16_t bits = sf_rows[i][dy * den / num];
+            uint16_t bits = sf_rows[i][row_map[dy]];
             if (!bits) continue;
             for (int dx = 0; dx < gw; dx++) {
-                if (bits & (0x8000 >> (dx * den / num))) {
+                if (bits & (0x8000 >> col_map[dx])) {
                     int xx = gx + dx;
                     if (xx >= 0 && xx < GFX_LCD_WIDTH) dest[yy][xx] = color;
                 }
@@ -1024,8 +1052,14 @@ static bool aod_active;
 
 static void undim(void)
 {
-    if (aod_active) aod_exit();
-    lcd_BacklightLevel = saved_backlight;
+    if (aod_active) {
+        /* leaving the clock face: full brightness comes back together with
+           the next picture (aod_show_frame / aod_restore_lcd), not before it
+           has been drawn */
+        aod_exit();
+    } else {
+        lcd_BacklightLevel = saved_backlight;
+    }
     dimmed = false;
 }
 
@@ -1064,7 +1098,9 @@ static void lcd_show_synced(uint8_t *frame)
 {
     lcd_IntAcknowledge = LCD_INT_LNBU;
     lcd_UpBase = (uint24_t)frame;
-    for (uint24_t i = 0; i < 400000 && !(lcd_IntStatus & LCD_INT_LNBU); i++) ;
+    /* a refresh is 1/60 s; give up after roughly two, so a missed flag can
+       never hold things up */
+    for (uint24_t i = 0; i < 40000 && !(lcd_IntStatus & LCD_INT_LNBU); i++) ;
 }
 
 /* Draw the clock face into the hidden buffer, packed to 1 bpp. */
@@ -1181,6 +1217,7 @@ static void aod_restore_lcd(void)
     lcd_UpBase = (uint24_t)lcd_Ram;
     lcd_Control = aod_saved_control;
     apply_theme();                  /* palette entries 0 and 1 were changed */
+    lcd_BacklightLevel = saved_backlight;
     aod_closing = false;
 }
 
@@ -1188,9 +1225,11 @@ static void aod_restore_lcd(void)
 static void aod_show_frame(uint8_t *frame)
 {
     lcd_show_synced(frame);
-    /* now, at the start of a frame: back to 8 bpp and the theme colours */
+    /* now, at the start of a frame: back to 8 bpp, the theme colours and full
+       brightness, all together */
     lcd_Control = aod_saved_control;
     apply_theme();
+    lcd_BacklightLevel = saved_backlight;
     aod_closing = false;
 }
 
@@ -1319,6 +1358,9 @@ enum {
  */
 static bool aod_requested;
 
+/* Set while lock_screen runs (see the dimming in idle_step). */
+static bool on_lock_screen;
+
 /* The clock face was opened with [ON]: it stays up, no auto-off. */
 static bool aod_manual;
 
@@ -1404,7 +1446,12 @@ static uint8_t idle_step(uint8_t key)
         power_off();
         return IDLE_POWERED;
     }
-    if (!dimmed && idle >= DIM_SECONDS) dim();
+    if (!dimmed && idle >= DIM_SECONDS) {
+        /* on the lock screen with always-on the clock face comes up in this
+           same pass and sets its own brightness when it appears */
+        if (on_lock_screen && cfg.always_on) dimmed = true;
+        else dim();
+    }
     return IDLE_NONE;
 }
 
@@ -1648,6 +1695,7 @@ static uint8_t fails;
 
 static void lock_screen(void)
 {
+    on_lock_screen = true;
     char entry[PIN_MAX];
     uint8_t n = 0;
     uint8_t redraw = R_ALL;
@@ -1716,6 +1764,7 @@ static void lock_screen(void)
             if (ok) {
                 fails = 0;
                 unlock_animation(n);
+                on_lock_screen = false;
                 return;
             }
             if (fails < 250) fails++;
@@ -1771,7 +1820,7 @@ static void lock_screen(void)
             aod_requested = false;
             n = 0;
             lock_wipe(entry, sizeof entry);
-            if (!dimmed) dim();
+            dimmed = true;                  /* aod_enter sets the brightness */
             aod_enter();
         }
         if (aod_active) {
