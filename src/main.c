@@ -2,7 +2,7 @@
  * LOCK - a color lock screen for the TI-84 Plus CE
  *
  * Run the program to lock the calculator; [2nd][ON] turns the calculator off
- * and it wakes back into the lock screen. The passcode (4-16 digits) is set
+ * and it wakes back into the lock screen. The passcode (4-16 keys) is set
  * on first launch and stored salted + hashed in the archived appvar LockScr.
  * After unlocking, a settings menu lets you change the passcode, theme and
  * clock format.
@@ -200,6 +200,29 @@ static uint8_t key_to_digit(uint8_t key)
         case sk_8: return 8;
         case sk_9: return 9;
         default:   return 0xFF;
+    }
+}
+
+/*
+ * Passcode symbol for a key, or 0xFF if the key can't be part of a passcode
+ * ([ENTER], [DEL], [CLEAR], [2nd], [ALPHA]; [ON] isn't a keypad key at all).
+ * Digits keep the values 0-9 they always had, so existing passcodes still
+ * match; every other key is 0x40 + its scan code, which can't collide.
+ */
+static uint8_t pin_symbol(uint8_t key)
+{
+    uint8_t d = key_to_digit(key);
+    if (d != 0xFF) return d;
+    switch (key) {
+        case 0:
+        case sk_Enter:
+        case sk_Del:
+        case sk_Clear:
+        case sk_2nd:
+        case sk_Alpha:
+            return 0xFF;
+        default:
+            return key <= 0x38 ? (uint8_t)(0x40 + key) : 0xFF;
     }
 }
 
@@ -1475,12 +1498,12 @@ static uint8_t prompt_new_pin(const char *title, char *out)
 {
     uint8_t n = 0;
     uint8_t redraw = R_ALL;
-    const char *hint = "4-16 digits, then [ENTER]";
+    const char *hint = "4-16 keys, then [ENTER]";
     bool hint_err = false;
 
     for (;;) {
         uint8_t key = os_GetCSC();
-        uint8_t d = key_to_digit(key);
+        uint8_t d = pin_symbol(key);
 
         uint8_t ev = idle_update(key);
         if (take_status_redraw()) redraw |= R_STATUS;   /* tags, power, USB, minute */
@@ -1580,7 +1603,7 @@ static bool setup_pin(void)
 /* Lock screen layout: each piece repaints its own strip of background. */
 /*
  * Clock rows 30-77. Bottom-anchored stack, ending a few pixels above the key
- * hints (row 211): padlock 120-155 (raised shackle from 111), prompt line
+ * hints (rows 211-232, two lines): padlock 120-155 (raised shackle from 111), prompt line
  * 165-172 (shows "Enter Passcode", or the wrong-passcode / lockout message in
  * its place), box 179-206. The name fills the gap between clock and padlock.
  */
@@ -1654,8 +1677,8 @@ static void render_lock_full(uint8_t typed, const char *msg)
     draw_prompt(msg, C_ERROR);
     draw_field(typed, LOCK_FIELD_Y, 0, C_WHITE);
     text_color(C_SOFT);
-    print_centered("[ENTER] unlock   [DEL] erase", 211);
-    print_centered("[2nd][ON] turn off", 225);
+    print_centered("[ON] always-on   [2nd][ON] turn off", 211);
+    print_centered("[ALPHA][ON] USB power bank", 225);
     end_frame();
 }
 
@@ -1734,7 +1757,7 @@ static void lock_screen(void)
         }
 
         if (key) {
-            uint8_t d = key_to_digit(key);
+            uint8_t d = pin_symbol(key);
             if (uptime < lock_until) {
                 /* ignore input during a lockout */
             } else if (d != 0xFF && n < PIN_MAX) {

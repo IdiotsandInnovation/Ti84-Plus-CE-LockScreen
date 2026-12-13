@@ -6,7 +6,8 @@ A color lock screen for the TI-84 Plus CE, written in C with eZ80 assembly helpe
 ## Features
 
 - Gradient lock screen with a large clock, the date, a battery meter and a padlock icon
-- Passcode of 4–16 digits, which you set yourself and can change later
+- Passcode of 4–16 keys, which you set yourself and can change later: digits, letters,
+  operators, arrows and so on (any key except `ENTER`, `DEL`, `CLEAR`, `2nd`, `ALPHA`, `ON`)
 - The passcode box shows one dot per digit typed and never shows how long the passcode is
 - `2nd` then `ON` turns the calculator off. Pressing `ON` again wakes it straight into the lock screen.
 - Passcode is stored as a salted hash in an archived appvar (`LockScr`), never as plain text
@@ -38,7 +39,7 @@ A color lock screen for the TI-84 Plus CE, written in C with eZ80 assembly helpe
 
 | Key | Lock screen | Settings |
 | --- | --- | --- |
-| `0`–`9` | type a digit | |
+| any other key | type a passcode key | |
 | `DEL` | erase a digit | |
 | `CLEAR` | clear the entry | exit to the OS |
 | `ENTER` | unlock | select |
