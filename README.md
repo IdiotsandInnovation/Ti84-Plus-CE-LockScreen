@@ -38,8 +38,8 @@ A color lock screen for the TI-84 Plus CE, written in C with eZ80 assembly helpe
 ## Screens
 <img src="Lockscreen.png" alt="Lockscreen">
 <img src="always-on.png" alt="Always on screen">
-<img src="always-on-menu.png" alt="Always-on settings menu">
 <img src="settings.png" alt="Settings Menu">
+<img src="always-on-menu.png" alt="Always-on settings menu">
 
 ## Usage
 
