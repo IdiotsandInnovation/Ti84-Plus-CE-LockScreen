@@ -1311,9 +1311,13 @@ static void usb_host_start(void)
 {
     usb_devices = 0;
     usb_overcurrent = false;
-    /* the C heap rather than the OS's: keeps clear of the OS's own use */
-    usb_Init(usb_event, NULL, NULL,
-             (USB_DEFAULT_INIT_FLAGS & ~USB_USE_OS_HEAP) | USB_USE_C_HEAP);
+    /*
+     * The library's default memory (the OS's application heap area). Not
+     * USB_USE_C_HEAP: that one is only safe if the program's own memory is
+     * moved to end at 0xD10000, and otherwise the driver overwrites the
+     * program's variables (which froze the calculator).
+     */
+    usb_Init(usb_event, NULL, NULL, USB_DEFAULT_INIT_FLAGS);
     usb_host_on = true;             /* usb_Cleanup is due even if Init failed */
     usb_status_dirty = true;
 }
