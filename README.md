@@ -35,6 +35,12 @@ A color lock screen for the TI-84 Plus CE, written in C with eZ80 assembly helpe
   change or remove the passcode
 #### Note: The calculator can output very little power (Like 500mAh MAX). Don't expect it to be able to charge your phone or even power your Arduino.
 
+## Screens
+<img src="Lockscreen.png" alt="Lockscreen">
+<img src="always-on.png" alt="Always on screen">
+<img src="always-on-menu.png" alt="Always-on settings menu">
+<img src="settings.png" alt="Settings Menu">
+
 ## Usage
 
 | Key | Lock screen | Settings |
