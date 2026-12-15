@@ -223,3 +223,18 @@ _lock_pack_1bpp:
 	or	a, c
 	jr	nz, .pack_byte
 	ret
+
+; ---------------------------------------------------------------------------
+; void lock_wait_irq(void);
+;
+; Sleeps until an interrupt: EI and HALT back to back (an interrupt is only
+; taken after the instruction following EI, so one that is already pending
+; wakes the HALT at once instead of slipping in between and being missed),
+; then DI so the caller can restore its interrupt setup undisturbed.
+; ---------------------------------------------------------------------------
+	public	_lock_wait_irq
+_lock_wait_irq:
+	ei
+	halt
+	di
+	ret

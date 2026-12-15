@@ -9,6 +9,7 @@
  */
 
 #include <graphx.h>
+#include <intce.h>
 #include <fileioc.h>
 #include <keypadc.h>
 #include <stdbool.h>
@@ -30,6 +31,7 @@ unsigned int lock_hash(const void *data, uint8_t len, unsigned int seed);
 void lock_wipe(void *data, uint8_t len);
 void lock_power_off(void);
 void lock_pack_1bpp(uint8_t *buf);
+void lock_wait_irq(void);
 
 /* ---- configuration ----------------------------------------------------- */
 
@@ -226,17 +228,33 @@ static uint8_t pin_symbol(uint8_t key)
     }
 }
 
-/* Seconds counter driven by the RTC, so it works without timers. */
+/*
+ * Seconds since the program started, from the real-time clock: it stays
+ * right however long the CPU sleeps (always-on) or the calculator is off.
+ */
 static uint8_t last_rtc_sec = 0xFF;
 static unsigned int uptime;
+static unsigned long uptime_base;
+
+static unsigned long rtc_now(void)
+{
+    uint8_t s;
+    unsigned long t;
+    do {                            /* re-read if a second ticked mid-way */
+        s = rtc_Seconds;
+        t = rtc_Days * 86400ul + rtc_Hours * 3600ul + rtc_Minutes * 60ul + s;
+    } while (s != rtc_Seconds);
+    return t;
+}
 
 static void tick(void)
 {
     uint8_t s = rtc_Seconds;
-    if (s != last_rtc_sec) {
-        if (last_rtc_sec != 0xFF) uptime++;
-        last_rtc_sec = s;
-    }
+    if (s == last_rtc_sec) return;  /* cheap check on every pass */
+    unsigned long now = rtc_now();
+    if (last_rtc_sec == 0xFF) uptime_base = now;
+    last_rtc_sec = s;
+    uptime = (unsigned int)(now - uptime_base);
 }
 
 /* ---- settings storage -------------------------------------------------- */
@@ -1269,6 +1287,40 @@ static void aod_exit(void)
     aod_closing = true;
 }
 
+/*
+ * Always-on: sleep until something happens instead of polling non-stop.
+ * The CPU halts until a key is pressed (the keypad in its "any key" mode,
+ * which raises an interrupt and needs no scanning), [ON], or the clock's
+ * once-a-minute interrupt (time to redraw the face). These go through the
+ * OS's interrupt handler, which acknowledges keypad and clock interrupts like
+ * any source it has no special use for; everything is restored afterwards.
+ */
+static void aod_sleep(void)
+{
+    uint24_t int_mask = int_EnableConfig;
+    uint8_t kb_cfg = kb_Config, kb_int = kb_EnableInt, rtc_ctl = rtc_Control;
+
+    int_Disable();
+    kb_EnableInt = KB_MODE_1_PRESS;
+    kb_IntAcknowledge = KB_MODE_1_PRESS;
+    kb_SetMode(MODE_1_INDISCRIMINATE);
+    rtc_IntAcknowledge = RTC_MIN_INT;
+    rtc_Control = rtc_ctl | RTC_MIN_INT_SOURCE;
+    int_Acknowledge = INT_ON | INT_KEYBOARD | INT_RTC;
+    int_EnableConfig = INT_ON | INT_KEYBOARD | INT_RTC;
+
+    if (!kb_On) lock_wait_irq();    /* ei; halt; di */
+
+    rtc_Control = rtc_ctl;
+    rtc_IntAcknowledge = RTC_MIN_INT;
+    kb_Config = kb_cfg;
+    kb_EnableInt = kb_int;
+    kb_IntAcknowledge = KB_MODE_1_PRESS;
+    int_EnableConfig = int_mask;
+    int_Acknowledge = INT_KEYBOARD | INT_RTC;
+    int_Enable();
+}
+
 /* ---- USB host ("power bank") mode -------------------------------------- */
 
 /*
@@ -1337,7 +1389,15 @@ static void power_off(void)
     undim();                        /* lock_power_off restores this level */
     if (aod_closing) aod_restore_lcd();     /* don't turn off mid-handoff */
     if (host) usb_host_stop();      /* the CPU halts while off: pause it */
+    /* nothing needs the keypad scanned or the timers running while off
+       ([ON] isn't part of the keypad matrix) */
+    uint8_t kb_mode = kb_GetMode();
+    uint16_t timers = timer_Control;
+    kb_SetMode(MODE_0_IDLE);
+    timer_Control = timers & ~(TIMER1_ENABLE | TIMER2_ENABLE | TIMER3_ENABLE);
     lock_power_off();               /* returns when ON is pressed again */
+    timer_Control = timers;
+    kb_SetMode(kb_mode);
     if (host) usb_host_start();
     apply_theme();                  /* re-send the palette after the LCD restart */
     while (os_GetCSC()) ;           /* drop keys pressed while off */
@@ -1854,6 +1914,9 @@ static void lock_screen(void)
             /* new minute, or the charger was plugged in / pulled out */
             if (redraw & (R_CLOCK | R_STATUS)) aod_show();
             redraw = 0;                         /* the clock face is showing */
+            /* nothing to do until a key, [ON] or the next minute; the USB
+               host driver needs polling, so stay awake while it runs */
+            if (!usb_host_on) aod_sleep();
             continue;
         }
 
